@@ -185,4 +185,42 @@ describe("OpenAI-compatible profile keys", () => {
 
     expect(store.settings.openaicompat_profiles).toEqual([]);
   });
+
+  it("doesn't give a new profile the old secret while the keychain is unavailable", async () => {
+    const { store } = await setup({ openaicompat_profiles: [work] }, false);
+    await loadOpenAICompatProfile(store, work);
+
+    expect(profileUpdate(store, "new", "New").profile.secretName).toBe(
+      undefined,
+    );
+  });
+
+  it("keeps a typed key out of another profile's missing secret", async () => {
+    const { store, secrets } = await setup(
+      {
+        openaicompat_profiles: [work],
+        openaicompat_apiBase: "https://typed.example",
+        openaicompat_apiKey: "sk-typed",
+        secretNames: { openaicompat_apiKey: "work-key" },
+      },
+      true,
+      undefined,
+      new Map(),
+    );
+
+    expect(store.settings.openaicompat_apiKey).toBe("sk-typed");
+    expect(secrets.get("work-key")).toBeUndefined();
+  });
+
+  it("moves a profile's key under a name other devices don't already use", async () => {
+    const { store } = await setup(
+      { openaicompat_profiles: [{ ...local, apiKey: "sk-plain" }] },
+      true,
+      undefined,
+      new Map(),
+    );
+
+    const name = store.settings.openaicompat_profiles[0].secretName;
+    expect(name).toMatch(/^aloud-openaicompat-api-key-[a-z0-9]+$/);
+  });
 });

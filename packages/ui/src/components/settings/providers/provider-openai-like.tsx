@@ -31,11 +31,10 @@ function getCurrentOpenAICompatProfile(
   id: string,
   name: string,
 ): OpenAICompatProfile {
-  // Without a keychain, a typed key wins over the name of an unreadable secret
-  const secretName =
-    store.usesSecretStore || !store.settings.openaicompat_apiKey
-      ? store.settings.secretNames.openaicompat_apiKey
-      : undefined;
+  // Without a keychain the key behind a name is unknown, so it isn't reused
+  const secretName = store.usesSecretStore
+    ? store.settings.secretNames.openaicompat_apiKey
+    : undefined;
   return {
     id,
     name,
