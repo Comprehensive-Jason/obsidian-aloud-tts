@@ -21,6 +21,7 @@ import {
   safeGetSecret,
   withoutSecretValues,
 } from "./secretSettings";
+import { CommentHandling } from "../util/cleanMarkdown";
 export { MARKETING_NAME, MARKETING_NAME_LONG } from "../marketing";
 
 export type ProviderModelConfigs = GeminiModelConfig &
@@ -37,6 +38,7 @@ export type ProviderModelConfigs = GeminiModelConfig &
 export type TTSPluginSettings = {
   modelProvider: ModelProvider;
   chunkType: "sentence" | "paragraph";
+  commentHandling: CommentHandling;
   playbackSpeed: number;
   cacheType: "local" | "vault";
   cacheDurationMillis: number;
@@ -246,6 +248,7 @@ export type ModelProvider = (typeof modelProviders)[number];
 export const DEFAULT_SETTINGS: TTSPluginSettings = {
   modelProvider: "openai",
   chunkType: "sentence",
+  commentHandling: "read",
   playbackSpeed: 1.0,
   secretNames: {},
   cacheDurationMillis: 1000 * 60 * 60 * 24 * 7, // 7 days
