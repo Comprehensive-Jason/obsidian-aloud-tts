@@ -9,6 +9,7 @@ import {
   Notice,
   Setting,
   TFile,
+  WorkspaceLeaf,
   loadPdfJs,
 } from "obsidian";
 import * as React from "react";
@@ -40,7 +41,12 @@ export interface ObsidianBridge
     editor: Editor,
     options?: { extendShort?: boolean },
   ) => void;
-  playDetached: (text: string, filename?: string, start?: number) => void;
+  playDetached: (
+    text: string,
+    filename?: string,
+    start?: number,
+    leaf?: WorkspaceLeaf,
+  ) => void;
   playSelection: () => void;
   hasOtherTextInFocus: () => boolean;
   playClipboard: () => Promise<void>;
@@ -71,6 +77,7 @@ interface PdfJs {
 
 type PdfFileView = {
   file: TFile | null;
+  leaf?: WorkspaceLeaf;
   getViewType: () => string;
   containerEl?: HTMLElement;
   contentEl?: HTMLElement;
@@ -89,6 +96,9 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
   isDetachedAudio: boolean = false;
   activeViewType: string | null = null;
   private _playingIconRoot: Root | null = null;
+  private _playingIconEl: HTMLElement | null = null;
+  // the tab detached audio plays from, such as a PDF's
+  private _detachedLeaf: WorkspaceLeaf | null = null;
   get detachedAudio(): boolean {
     return this.isDetachedAudio;
   }
@@ -304,18 +314,21 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
 
     this.activeFilename = this.active?.file?.name || null;
 
-    this._attachPlayingIconToEditor(this.activeEditorView);
+    this._attachPlayingIcon(this.activeEditorView?.leaf);
   };
 
-  _attachPlayingIconToEditor(editor: MarkdownView | null) {
+  /** Shows the playing icon on the tab of the leaf being played, if any. */
+  _attachPlayingIcon(leaf: WorkspaceLeaf | undefined) {
     // Unmount previous React root before creating a new one
     if (this._playingIconRoot) {
       this._playingIconRoot.unmount();
       this._playingIconRoot = null;
     }
+    this._playingIconEl?.remove();
+    this._playingIconEl = null;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const tabElement = (editor?.leaf as any | undefined)?.tabHeaderEl;
+    const tabElement = (leaf as any | undefined)?.tabHeaderEl;
 
     if (tabElement) {
       const inner = tabElement.querySelector(".workspace-tab-header-inner");
@@ -328,11 +341,13 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
           React.createElement(IsPlaying, {
             audio: this.audio,
             bridge: this,
-            editor: this.activeEditor!,
+            // undefined while detached audio plays, which matches activeEditor
+            editor: this.activeEditor,
             className: "tts-toolbar-icon",
           }),
         );
         inner.prepend(iconSpan);
+        this._playingIconEl = iconSpan;
       }
     }
   }
@@ -364,6 +379,13 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
 
   _onLayoutChange = () => {
     this._syncActiveViewType();
+    if (this.isDetachedAudio) {
+      // pause detached audio when its own tab closes; clipboard audio has none
+      if (this._detachedLeaf && !this._isLeafOpen(this._detachedLeaf)) {
+        this.audio.activeText?.pause();
+      }
+      return;
+    }
     // pause the current editor when its window closes
     const didMatch = this.app.workspace
       .getLeavesOfType("markdown")
@@ -375,6 +397,14 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
       this.activeFilename = this.active?.file?.name || null;
     }
   };
+
+  private _isLeafOpen(leaf: WorkspaceLeaf): boolean {
+    let open = false;
+    this.app.workspace.iterateAllLeaves((each) => {
+      open ||= each === leaf;
+    });
+    return open;
+  }
 
   _setFocusedEditor = () => {
     this._syncActiveViewType();
@@ -396,6 +426,8 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
       this._playingIconRoot.unmount();
       this._playingIconRoot = null;
     }
+    this._playingIconEl?.remove();
+    this._playingIconEl = null;
   };
 
   async playClipboard(): Promise<void> {
@@ -412,13 +444,26 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
     }
   }
 
-  /** `start` is where `text` begins in its document, when it's part of one. */
-  playDetached(text: string, filename?: string, start = 0): void {
+  /**
+   * `start` is where `text` begins in its document, when it's part of one, and
+   * `leaf` is the tab being played, such as a PDF view's.
+   */
+  playDetached(
+    text: string,
+    filename?: string,
+    start = 0,
+    leaf?: WorkspaceLeaf,
+  ): void {
     if (!text.trim()) {
       new Notice("No text selected to speak");
       return;
     }
     this.isDetachedAudio = true;
+    // the last played note's editor no longer plays this text
+    this.active = null;
+    this.activeObsidianEditor = undefined;
+    this._detachedLeaf = leaf || null;
+    this._attachPlayingIcon(leaf);
     void this.audio
       .startPlayer({
         filename: filename || text.slice(0, 20),
@@ -493,7 +538,7 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
     }
     const selection = this.getPdfSelection(view);
     if (selection) {
-      this.playDetached(selection, file.path);
+      this.playDetached(selection, file.path, 0, view.leaf);
       return;
     }
 
@@ -508,7 +553,7 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
         container instanceof HTMLElement ? firstVisibleSpan(container) : null;
       const start =
         (visible && pdf.offsetAt(visible.pageNumber, visible.spanIndex)) ?? 0;
-      this.playDetached(pdf.text.slice(start), file.path, start);
+      this.playDetached(pdf.text.slice(start), file.path, start, view.leaf);
     } catch (ex) {
       console.error("Failed to load PDF text", ex);
       new Notice("Failed to load PDF text");
