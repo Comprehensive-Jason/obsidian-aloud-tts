@@ -281,8 +281,8 @@ const HighlightSettings: React.FC<{
         <div className="setting-item-info">
           <div className="setting-item-name">Highlight Spoken Word</div>
           <div className="setting-item-description">
-            Highlight each word as it is spoken. ElevenLabs uses exact word
-            timings; other providers use an estimate.
+            Highlight each word as it is spoken. ElevenLabs and Kokoro use exact
+            word timings; other providers use an estimate.
           </div>
         </div>
         <div className="setting-item-control">
