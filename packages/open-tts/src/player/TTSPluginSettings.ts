@@ -99,6 +99,8 @@ export interface OpenAICompatProfile {
   id: string;
   name: string;
   apiKey: string;
+  /** With a secret store, the secret holding this profile's key (apiKey stays empty) */
+  secretName?: string;
   apiBase: string;
   ttsModel: string;
   ttsVoice: string;
