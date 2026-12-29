@@ -31,9 +31,11 @@ function getCurrentOpenAICompatProfile(
   id: string,
   name: string,
 ): OpenAICompatProfile {
-  const secretName = store.usesSecretStore
-    ? store.settings.secretNames.openaicompat_apiKey
-    : undefined;
+  // Without a keychain, a typed key wins over the name of an unreadable secret
+  const secretName =
+    store.usesSecretStore || !store.settings.openaicompat_apiKey
+      ? store.settings.secretNames.openaicompat_apiKey
+      : undefined;
   return {
     id,
     name,
@@ -52,25 +54,24 @@ export async function loadOpenAICompatProfile(
   store: TTSPluginSettingsStore,
   profile: OpenAICompatProfile,
 ) {
-  if (store.usesSecretStore) {
-    // also clears the last profile's secret, so its key never goes to this server
-    await store.setSecretName(
-      "openaicompat",
-      "openaicompat_apiKey",
-      profile.secretName ?? null,
-    );
+  const secretNames = { ...store.settings.secretNames };
+  if (profile.secretName) {
+    secretNames.openaicompat_apiKey = profile.secretName;
+  } else {
+    delete secretNames.openaicompat_apiKey;
   }
+  // One save, so a key is never stored next to another profile's server
   await store.updateModelSpecificSettings("openaicompat", {
     openaicompat_activeProfileId: profile.id,
-    ...(profile.secretName && store.usesSecretStore
-      ? {}
-      : { openaicompat_apiKey: profile.apiKey }),
+    secretNames,
+    openaicompat_apiKey: profile.secretName ? "" : profile.apiKey,
     openaicompat_apiBase: profile.apiBase,
     openaicompat_ttsModel: profile.ttsModel,
     openaicompat_ttsVoice: profile.ttsVoice,
     openaicompat_responseFormat: profile.responseFormat,
     openaicompat_generationSpeed: profile.generationSpeed,
   });
+  store.refreshSecrets();
 }
 
 const OpenAICompatibleProfilesComponent: React.FC<{
