@@ -1,6 +1,27 @@
 import { migrateToSecrets, type SecretStore } from "./secretSettings";
 import type { TTSPluginSettings } from "./TTSPluginSettings";
 
+/**
+ * `secrets`, but with every name the settings use counted as taken. A name synced
+ * from another device may be missing here, and must not be given another key.
+ */
+export function withUsedNamesTaken(
+  settings: TTSPluginSettings,
+  secrets: SecretStore,
+): SecretStore {
+  const names = [
+    ...Object.values(settings.secretNames),
+    ...settings.openaicompat_profiles.flatMap((profile) =>
+      profile.secretName ? [profile.secretName] : [],
+    ),
+  ];
+  return {
+    getSecret: (id) => secrets.getSecret(id),
+    setSecret: (id, value) => secrets.setSecret(id, value),
+    listSecrets: () => [...new Set([...secrets.listSecrets(), ...names])],
+  };
+}
+
 /** Moves keys saved in plaintext inside profiles into the secret store. */
 function migrateProfileKeys(
   settings: TTSPluginSettings,
@@ -20,7 +41,10 @@ function migrateProfileKeys(
       return secretName ? { ...profile, apiKey: "", secretName } : profile;
     },
   );
-  return { ...settings, openaicompat_profiles };
+  const changed = openaicompat_profiles.some(
+    (profile, i) => profile !== settings.openaicompat_profiles[i],
+  );
+  return changed ? { ...settings, openaicompat_profiles } : settings;
 }
 
 /**
@@ -47,12 +71,17 @@ function dropOtherProfilesSecret(
     return settings;
   }
   const secretNames = { ...settings.secretNames };
-  if (active.secretName) {
+  delete secretNames.openaicompat_apiKey;
+  // the active profile's own key is only right while its server is unedited
+  const unedited = active.apiBase === settings.openaicompat_apiBase;
+  if (unedited && active.secretName) {
     secretNames.openaicompat_apiKey = active.secretName;
-  } else {
-    delete secretNames.openaicompat_apiKey;
   }
-  return { ...settings, secretNames, openaicompat_apiKey: active.apiKey };
+  return {
+    ...settings,
+    secretNames,
+    openaicompat_apiKey: unedited ? active.apiKey : "",
+  };
 }
 
 /** Repairs saved profiles' credentials. Returns `settings` itself if they're fine. */

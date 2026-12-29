@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { pluginSettingsStore, type TTSPluginSettings } from "open-tts";
-import { loadOpenAICompatProfile } from "./provider-openai-like";
+import { loadOpenAICompatProfile, profileUpdate } from "./provider-openai-like";
 
 const work = {
   id: "work",
@@ -20,8 +20,12 @@ const local = {
   apiBase: "http://localhost:8880",
 };
 
-async function setup(data: Partial<TTSPluginSettings>, keychain = true) {
-  const secrets = new Map([["work-key", "sk-work"]]);
+async function setup(
+  data: Partial<TTSPluginSettings>,
+  keychain = true,
+  setSecret?: () => never,
+  secrets = new Map([["work-key", "sk-work"]]),
+) {
   const saves: TTSPluginSettings[] = [];
   const store = await pluginSettingsStore(
     () => Promise.resolve({ version: 2, ...data }),
@@ -33,7 +37,8 @@ async function setup(data: Partial<TTSPluginSettings>, keychain = true) {
       ? {
           secrets: {
             getSecret: (id) => secrets.get(id) ?? null,
-            setSecret: (id, value) => void secrets.set(id, value),
+            setSecret:
+              setSecret ?? ((id, value) => void secrets.set(id, value)),
             listSecrets: () => [...secrets.keys()],
           },
         }
@@ -109,5 +114,75 @@ describe("OpenAI-compatible profile keys", () => {
     expect(store.settings.openaicompat_apiKey).toBe("sk-plain");
     expect([...secrets.values()]).toContain("sk-plain");
     expect(JSON.stringify(saves)).not.toContain("sk-plain");
+  });
+
+  it("doesn't store a key under a name another profile is waiting for", async () => {
+    const synced = { ...work, secretName: "aloud-openaicompat-api-key" };
+    const { store } = await setup(
+      { openaicompat_profiles: [synced, { ...local, apiKey: "sk-private" }] },
+      true,
+      undefined,
+      new Map(),
+    );
+
+    await loadOpenAICompatProfile(store, synced);
+
+    expect(store.settings.openaicompat_apiKey).toBe("");
+    expect(store.missingSecrets).toHaveLength(1);
+  });
+
+  it("doesn't restore the active profile's key once its server was edited", async () => {
+    const other = { ...local, secretName: "other-key" };
+    const { store } = await setup({
+      openaicompat_profiles: [work, other],
+      openaicompat_activeProfileId: "local",
+      openaicompat_apiBase: "http://localhost:1234",
+      secretNames: { openaicompat_apiKey: "work-key" },
+    });
+
+    expect(store.settings.secretNames).toEqual({});
+    expect(store.settings.openaicompat_apiKey).toBe("");
+  });
+
+  it("saves a key typed while the keychain is unavailable in place of the old secret", async () => {
+    const { store } = await setup({ openaicompat_profiles: [work] }, false);
+    await loadOpenAICompatProfile(store, work);
+    await store.updateModelSpecificSettings("openaicompat", {
+      openaicompat_apiKey: "sk-new",
+      openaicompat_apiBase: "https://new.example",
+    });
+
+    const update = profileUpdate(store, "work", "Work");
+
+    expect(update.profile).toMatchObject({
+      apiKey: "sk-new",
+      secretName: undefined,
+    });
+    expect(update.secretNames).toEqual({});
+  });
+
+  it("doesn't save on load when the keychain refuses a profile's key", async () => {
+    const { store, saves } = await setup(
+      {
+        openaicompat_profiles: [{ ...local, apiKey: "sk-plain" }],
+        openaicompat_apiKey: "sk-top",
+        secretNames: { openaicompat_apiKey: "gone" },
+      },
+      true,
+      () => {
+        throw new Error("locked");
+      },
+    );
+
+    expect(store.settings.openaicompat_profiles[0].apiKey).toBe("sk-plain");
+    expect(saves).toEqual([]);
+  });
+
+  it("loads settings whose profiles are null", async () => {
+    const { store } = await setup({
+      openaicompat_profiles: null as unknown as [],
+    });
+
+    expect(store.settings.openaicompat_profiles).toEqual([]);
   });
 });

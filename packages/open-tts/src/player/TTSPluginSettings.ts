@@ -22,7 +22,10 @@ import {
   withoutSecretValues,
 } from "./secretSettings";
 import { CommentHandling } from "../util/cleanMarkdown";
-import { reconcileProfileKeys } from "./openAICompatProfiles";
+import {
+  reconcileProfileKeys,
+  withUsedNamesTaken,
+} from "./openAICompatProfiles";
 export { MARKETING_NAME, MARKETING_NAME_LONG } from "../marketing";
 
 export type ProviderModelConfigs = GeminiModelConfig &
@@ -419,8 +422,9 @@ export async function pluginSettingsStore(
   saveData: (data: unknown) => Promise<void>,
   options?: PluginSettingsStoreOptions,
 ): Promise<TTSPluginSettingsStore> {
-  const secrets = options?.secrets;
   const parsed = parsePluginSettings(await loadData());
+  const secrets =
+    options?.secrets && withUsedNamesTaken(parsed, options.secrets);
   let loaded = reconcileProfileKeys(parsed, secrets);
   let needsInitialSave = loaded !== parsed;
   let missing: MissingSecret[] = [];
@@ -618,6 +622,9 @@ const parsePluginSettings = (toParse: unknown): TTSPluginSettings => {
     data = migrateToVersion2(data);
   }
   data.secretNames = normalizeSecretNames(data.secretNames);
+  if (!Array.isArray(data.openaicompat_profiles)) {
+    data.openaicompat_profiles = [];
+  }
   return data;
 };
 

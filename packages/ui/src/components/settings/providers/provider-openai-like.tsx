@@ -50,20 +50,41 @@ function getCurrentOpenAICompatProfile(
   };
 }
 
-export async function loadOpenAICompatProfile(
+/** The current settings as a profile, and the secret names to save along with it */
+export function profileUpdate(
+  store: TTSPluginSettingsStore,
+  id: string,
+  name: string,
+): {
+  profile: OpenAICompatProfile;
+  secretNames: TTSPluginSettingsStore["settings"]["secretNames"];
+} {
+  const profile = getCurrentOpenAICompatProfile(store, id, name);
+  return { profile, secretNames: secretNamesFor(store, profile) };
+}
+
+/** Names the profile's own secret, or none, so another profile's is never kept */
+function secretNamesFor(
   store: TTSPluginSettingsStore,
   profile: OpenAICompatProfile,
-) {
+): TTSPluginSettingsStore["settings"]["secretNames"] {
   const secretNames = { ...store.settings.secretNames };
   if (profile.secretName) {
     secretNames.openaicompat_apiKey = profile.secretName;
   } else {
     delete secretNames.openaicompat_apiKey;
   }
+  return secretNames;
+}
+
+export async function loadOpenAICompatProfile(
+  store: TTSPluginSettingsStore,
+  profile: OpenAICompatProfile,
+) {
   // One save, so a key is never stored next to another profile's server
   await store.updateModelSpecificSettings("openaicompat", {
     openaicompat_activeProfileId: profile.id,
-    secretNames,
+    secretNames: secretNamesFor(store, profile),
     openaicompat_apiKey: profile.secretName ? "" : profile.apiKey,
     openaicompat_apiBase: profile.apiBase,
     openaicompat_ttsModel: profile.ttsModel,
@@ -93,7 +114,11 @@ const OpenAICompatibleProfilesComponent: React.FC<{
   async function saveProfile() {
     const name = profileName.trim() || activeProfile?.name || "Default";
     const id = activeProfile?.id ?? createProfileId();
-    const updatedProfile = getCurrentOpenAICompatProfile(store, id, name);
+    const { profile: updatedProfile, secretNames } = profileUpdate(
+      store,
+      id,
+      name,
+    );
 
     const nextProfiles = activeProfile
       ? profiles.map((profile) =>
@@ -104,17 +129,19 @@ const OpenAICompatibleProfilesComponent: React.FC<{
     await store.updateModelSpecificSettings("openaicompat", {
       openaicompat_activeProfileId: id,
       openaicompat_profiles: nextProfiles,
+      secretNames,
     });
   }
 
   async function saveAsNewProfile() {
     const name = profileName.trim() || "New profile";
     const id = createProfileId();
-    const newProfile = getCurrentOpenAICompatProfile(store, id, name);
+    const { profile: newProfile, secretNames } = profileUpdate(store, id, name);
 
     await store.updateModelSpecificSettings("openaicompat", {
       openaicompat_activeProfileId: id,
       openaicompat_profiles: [...profiles, newProfile],
+      secretNames,
     });
   }
 
