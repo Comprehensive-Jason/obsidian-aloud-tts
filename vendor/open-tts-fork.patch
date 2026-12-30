@@ -88,7 +88,7 @@ index 33baca3..034404c 100644
  
    private static readonly MAX_BUFFER_BEHIND_SECS = 60;
 diff --git a/src/index.ts b/src/index.ts
-index 0effac9..8251656 100644
+index 0effac9..474a5ff 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -5,6 +5,7 @@ export * from "./models/fish";
@@ -99,13 +99,16 @@ index 0effac9..8251656 100644
  export * from "./models/minimax";
  export * from "./models/openai";
  export * from "./models/openai-like";
-@@ -27,4 +28,10 @@ export * from "./player/onMultiTextChanged";
+@@ -27,4 +28,13 @@ export * from "./player/onMultiTextChanged";
  export * from "./util/Minhash";
  export * from "./util/audioProcessing";
  export { default as cleanMarkup } from "./util/cleanMarkdown";
-+export type { CleanMarkupOptions, CommentHandling } from "./util/cleanMarkdown";
 +export { expandEmbeds } from "./util/expandEmbeds";
-+export type { EmbedLookup, ResolvedEmbed } from "./util/expandEmbeds";
++export type {
++  EmbeddedText,
++  EmbedLookup,
++  ResolvedEmbed,
++} from "./util/expandEmbeds";
  export * from "./util/misc";
 +export * from "./util/wordTiming";
 +export { formatMissingSecretMessage } from "./player/secretSettings";
@@ -681,52 +684,72 @@ index f875c35..194e776 100644
     * Calls text to speech, returning audio data with its media format.
     * For now, providers should return format "mp3" to match the current player assumptions.
 diff --git a/src/player/ActiveAudioText.ts b/src/player/ActiveAudioText.ts
-index 31a2115..19cc1ce 100644
+index 31a2115..43d8bdd 100644
 --- a/src/player/ActiveAudioText.ts
 +++ b/src/player/ActiveAudioText.ts
-@@ -6,6 +6,7 @@ import { ChunkPlayer } from "./ChunkPlayer";
+@@ -5,7 +5,15 @@ import { AudioSystem } from "./AudioSystem";
+ import { ChunkPlayer } from "./ChunkPlayer";
  import { onMultiTextChanged } from "./onMultiTextChanged";
  import { TTSErrorInfo } from "../models/tts-model";
- import { AudioText, AudioTextChunk, AudioTextOptions } from "./AudioTextChunk";
-+import { CleanMarkupOptions } from "../util/cleanMarkdown";
+-import { AudioText, AudioTextChunk, AudioTextOptions } from "./AudioTextChunk";
++import {
++  AudioText,
++  AudioTextChunk,
++  AudioTextOptions,
++  CommentPart,
++} from "./AudioTextChunk";
++import { cleanComment } from "../util/cleanMarkdown";
++import { CommentHandling } from "./TTSPluginSettings";
++import { findUnrendered } from "../util/findUnrendered";
  
  export interface TextEdit {
    position: number;
-@@ -154,33 +155,106 @@ export class ActiveAudioTextImpl implements ActiveAudioText {
+@@ -154,33 +162,119 @@ export class ActiveAudioTextImpl implements ActiveAudioText {
    }
  }
  
-+/**
-+ * Splits text into chunks, keeping each obsidian %% comment %% whole so that
-+ * cleanMarkup sees both of its delimiters.
-+ */
-+function splitIntoChunks(
++interface TextPiece {
++  rawText: string;
++  comment?: CommentPart;
++}
++
++/** Splits text into chunk-sized pieces that never mix comments and other text */
++function splitIntoPieces(
 +  text: string,
 +  chunkType: "sentence" | "paragraph",
 +  minChunkLength: number,
-+): string[] {
-+  const splitText = (part: string): string[] =>
++): TextPiece[] {
++  const split = (part: string): string[] =>
 +    chunkType === "sentence"
 +      ? splitSentences(part, { minLength: minChunkLength })
 +      : splitParagraphs(part, { maxChunkSize: 1000 });
-+  const splits: string[] = [];
-+  let lastIndex = 0;
-+  for (const comment of text.matchAll(/%%[\s\S]*?(?:%%|$)/g)) {
-+    const index = comment.index!;
-+    if (index > lastIndex) {
-+      splits.push(...splitText(text.slice(lastIndex, index)));
++  const pieces: TextPiece[] = [];
++  const addText = (part: string) => {
++    for (const rawText of split(part)) {
++      pieces.push({ rawText });
 +    }
-+    splits.push(comment[0]);
-+    lastIndex = index + comment[0].length;
++  };
++  let lastIndex = 0;
++  for (const { kind, from, to } of findUnrendered(text)) {
++    if (kind !== "comment") {
++      continue;
++    }
++    addText(text.slice(lastIndex, from));
++    // announce the first piece with something to say, not e.g. an image
++    let comment: CommentPart = "start";
++    for (const rawText of split(text.slice(from, to))) {
++      pieces.push({ rawText, comment });
++      if (cleanComment(rawText, false)) {
++        comment = "rest";
++      }
++    }
++    lastIndex = to;
 +  }
-+  if (lastIndex < text.length) {
-+    splits.push(...splitText(text.slice(lastIndex)));
-+  }
-+  return splits;
++  addText(text.slice(lastIndex));
++  return pieces;
 +}
 +
-+interface TrackSegment {
-+  rawText: string;
++interface TrackSegment extends TextPiece {
 +  /** offset in `opts.text` */
 +  start: number;
 +  /** offset in `opts.text` */
@@ -743,28 +766,28 @@ index 31a2115..19cc1ce 100644
 +  opts: AudioTextOptions,
 +  chunkType: "sentence" | "paragraph",
 +): TrackSegment[] {
-+  const split = (text: string): string[] =>
-+    splitIntoChunks(text, chunkType, opts.minChunkLength ?? 20);
++  const split = (text: string): TextPiece[] =>
++    splitIntoPieces(text, chunkType, opts.minChunkLength ?? 20);
 +  const segments: TrackSegment[] = [];
 +  const addText = (from: number, to: number) => {
 +    let start = from;
-+    for (const rawText of split(opts.text.slice(from, to))) {
++    for (const piece of split(opts.text.slice(from, to))) {
 +      segments.push({
-+        rawText,
++        ...piece,
 +        start,
-+        end: start + rawText.length,
++        end: start + piece.rawText.length,
 +        embedded: false,
 +      });
-+      start += rawText.length;
++      start += piece.rawText.length;
 +    }
 +  };
 +  let lastIndex = 0;
 +  const embeds = [...(opts.embeds ?? [])].sort((a, b) => a.from - b.from);
 +  for (const embed of embeds) {
 +    addText(lastIndex, embed.from);
-+    for (const rawText of split(embed.text)) {
++    for (const piece of split(embed.text)) {
 +      segments.push({
-+        rawText,
++        ...piece,
 +        start: embed.from,
 +        end: embed.to,
 +        embedded: true,
@@ -779,7 +802,7 @@ index 31a2115..19cc1ce 100644
  export function buildTrack(
    opts: AudioTextOptions,
    chunkType: "sentence" | "paragraph" = "sentence",
-+  cleanOptions: CleanMarkupOptions = {},
++  commentHandling: CommentHandling = "read",
  ): AudioText {
 -  const splits =
 -    chunkType === "sentence"
@@ -788,7 +811,8 @@ index 31a2115..19cc1ce 100644
 -        })
 -      : splitParagraphs(opts.text, { maxChunkSize: 1000 });
 +  const segments = splitIntoSegments(opts, chunkType);
-+  const splits = segments.map((segment) => segment.rawText);
++  // an embed of an empty note leaves nothing to split
++  const firstText = segments[0]?.rawText ?? "";
  
 -  let start = opts.start;
    const chunks = [];
@@ -803,11 +827,13 @@ index 31a2115..19cc1ce 100644
 +      start: opts.start + segment.start,
 +      end: opts.start + segment.end,
 +      embedded: segment.embedded,
-+      cleanOptions,
++      comment: segment.comment,
      });
++    const isSkipped = segment.comment && commentHandling === "skip";
      // Only include chunks that have actual text content after cleaning
-     if (chunk.text.trim().length > 0) {
+-    if (chunk.text.trim().length > 0) {
 -      start = end;
++    if (!isSkipped && chunk.text.trim().length > 0) {
        chunks.push(chunk);
 -    } else {
 -      // Skip empty chunks but maintain the character position
@@ -815,6 +841,17 @@ index 31a2115..19cc1ce 100644
      }
    }
    return observable({
+@@ -189,8 +283,8 @@ export function buildTrack(
+     friendlyName:
+       opts.filename +
+       ": " +
+-      splits[0].slice(0, 20) +
+-      (splits[0].length > 20 ? "..." : ""),
++      firstText.slice(0, 20) +
++      (firstText.length > 20 ? "..." : ""),
+     created: new Date().valueOf(),
+     chunks: chunks,
+   });
 diff --git a/src/player/AudioSink.ts b/src/player/AudioSink.ts
 index fd1bc00..28658e1 100644
 --- a/src/player/AudioSink.ts
@@ -843,7 +880,7 @@ index fd1bc00..28658e1 100644
    destroy(): void;
  }
 diff --git a/src/player/AudioStore.test.ts b/src/player/AudioStore.test.ts
-index 7742e99..669a102 100644
+index 7742e99..1e34a90 100644
 --- a/src/player/AudioStore.test.ts
 +++ b/src/player/AudioStore.test.ts
 @@ -38,6 +38,23 @@ describe("AudioStore", () => {
@@ -886,7 +923,7 @@ index 7742e99..669a102 100644
        });
        return active;
      }
-@@ -277,6 +296,27 @@ describe("AudioStore", () => {
+@@ -277,6 +296,85 @@ describe("AudioStore", () => {
        expect(tts.call.mock.calls[3][0]).toMatch(/^New /);
      });
  
@@ -911,31 +948,91 @@ index 7742e99..669a102 100644
 +      expect(tracks[2].start).toEqual(to + 1);
 +    });
 +
++    test("should shrink an embed's range by its link when the link is deleted", async () => {
++      const intro = "Intro sentence here. ";
++      const link = "![[A very long note name]]";
++      const text = `${intro}${link} Outro sentence here.`;
++      const from = intro.length;
++      const to = from + link.length;
++      const aat = await createActiveTrack({
++        text,
++        embeds: [{ from, to, text: "Short one." }],
++      });
++      aat.onTextChanged(from, "remove", link);
++      expect(aat.audio.chunks.map((chunk) => [chunk.start, chunk.end])).toEqual(
++        [
++          [0, from],
++          [from, from],
++          [from, text.length - link.length],
++        ],
++      );
++    });
++
++    test("should not shrink an embed's range below nothing when more than its link is deleted", async () => {
++      const intro = "Intro sentence here. ";
++      const text = `${intro}![[A]] Outro sentence here.`;
++      const from = intro.length;
++      const aat = await createActiveTrack({
++        text,
++        embeds: [
++          {
++            from,
++            to: from + 6,
++            text: "An embedded sentence much longer than its link.",
++          },
++        ],
++      });
++      aat.onTextChanged(from, "remove", text.slice(from));
++      expect(aat.audio.chunks.map((chunk) => [chunk.start, chunk.end])).toEqual(
++        [
++          [0, from],
++          [from, from],
++          [from, from],
++        ],
++      );
++    });
++
++    test("should keep an embed's chunks together when text is added after it", async () => {
++      const aat = await createActiveTrack({
++        text: "![[Source]]",
++        embeds: [{ from: 0, to: 11, text: "Sentence one. Sentence two." }],
++      });
++      aat.onTextChanged(11, "add", "!");
++      expect(aat.audio.chunks.map((chunk) => [chunk.start, chunk.end])).toEqual(
++        [
++          [0, 11],
++          [0, 11],
++        ],
++      );
++    });
++
      test("should update the tracks' positions forward when the text is added before", async () => {
        const a = "First there was one. ";
        const b = "Then there was two.";
 diff --git a/src/player/AudioStore.ts b/src/player/AudioStore.ts
-index 9430a1c..d0a3cac 100644
+index 9430a1c..609b2a8 100644
 --- a/src/player/AudioStore.ts
 +++ b/src/player/AudioStore.ts
-@@ -250,7 +250,9 @@ class AudioStoreImpl implements AudioStore {
+@@ -250,7 +250,11 @@ class AudioStoreImpl implements AudioStore {
  
    async startPlayer(opts: AudioTextOptions): Promise<ActiveAudioText> {
      await this.system.audioSink.clearMedia();
 -    const audio: AudioText = buildTrack(opts, this.system.settings.chunkType);
-+    const audio: AudioText = buildTrack(opts, this.system.settings.chunkType, {
-+      comments: this.system.settings.commentHandling,
-+    });
++    const audio: AudioText = buildTrack(
++      opts,
++      this.system.settings.chunkType,
++      this.system.settings.commentHandling,
++    );
      this.activeText?.destroy();
      mobx.runInAction(
        () => (this.activeText = new ActiveAudioTextImpl(audio, this.system)),
 diff --git a/src/player/AudioTextChunk.ts b/src/player/AudioTextChunk.ts
-index 8e8ae2e..2cb371e 100644
+index 8e8ae2e..0a37086 100644
 --- a/src/player/AudioTextChunk.ts
 +++ b/src/player/AudioTextChunk.ts
-@@ -1,10 +1,11 @@
+@@ -1,10 +1,13 @@
 -import cleanMarkup from "../util/cleanMarkdown";
-+import cleanMarkup, { CleanMarkupOptions } from "../util/cleanMarkdown";
++import cleanMarkup, { cleanComment } from "../util/cleanMarkdown";
  import { CancellablePromise } from "./CancellablePromise";
  import { TTSErrorInfo } from "../models/tts-model";
  import { AudioData } from "../models/tts-model";
@@ -943,10 +1040,12 @@ index 8e8ae2e..2cb371e 100644
  import { action, observable } from "mobx";
  import { DecodedAudioData } from "./AudioSink";
 +import { ResolvedEmbed } from "../util/expandEmbeds";
++
++export type CommentPart = "start" | "rest";
  
  /** data to run TTS on */
  export interface AudioTextOptions {
-@@ -16,6 +17,8 @@ export interface AudioTextOptions {
+@@ -16,6 +19,8 @@ export interface AudioTextOptions {
    end: number;
    // minimum chunk length before merging with the next (e.g. short sentences are added to the next sentence)
    minChunkLength?: number;
@@ -955,13 +1054,13 @@ index 8e8ae2e..2cb371e 100644
  }
  
  /** Container for lazily loaded TTS that's text has been chunked for faster streaming of output and seeking of position by chunk */
-@@ -56,9 +59,26 @@ export class AudioTextChunk {
+@@ -56,9 +61,26 @@ export class AudioTextChunk {
    /** Monotonic timeline end (seconds) within the owning epoch */
    timelineEndSeconds?: number;
  
 -  constructor(opts: { rawText: string; start: number; end: number }) {
-+  /** How this chunk's raw text is cleaned into speakable text */
-+  readonly cleanOptions: CleanMarkupOptions;
++  /** Set for text in an obsidian %% comment %%, whose start is announced */
++  readonly comment?: CommentPart;
 +
 +  /**
 +   * Whether the text comes from an ![[embed]] rather than the document. Embedded
@@ -973,27 +1072,39 @@ index 8e8ae2e..2cb371e 100644
 +    rawText: string;
 +    start: number;
 +    end: number;
-+    cleanOptions?: CleanMarkupOptions;
++    comment?: CommentPart;
 +    embedded?: boolean;
 +  }) {
 +    this.embedded = opts.embedded ?? false;
      this.rawText = opts.rawText;
 -    this.text = cleanMarkup(this.rawText);
-+    this.cleanOptions = opts.cleanOptions ?? {};
-+    this.text = cleanMarkup(this.rawText, this.cleanOptions);
++    this.comment = opts.comment;
++    this.text = this.clean(this.rawText);
      this.start = opts.start;
      this.end = opts.end;
      this.duration = undefined;
-@@ -110,7 +130,7 @@ export class AudioTextChunk {
+@@ -105,12 +127,19 @@ export class AudioTextChunk {
+     this.invalidateTimeline();
+   }
+ 
++  /** Turns this chunk's markdown into speakable text */
++  clean(rawText: string): string {
++    return this.comment
++      ? cleanComment(rawText, this.comment === "start")
++      : cleanMarkup(rawText);
++  }
++
+   updateText(rawText: string) {
+     if (this.rawText === rawText) {
        return;
      }
      this.rawText = rawText;
 -    this.text = cleanMarkup(this.rawText);
-+    this.text = cleanMarkup(this.rawText, this.cleanOptions);
++    this.text = this.clean(this.rawText);
      this.reset();
    }
  
-@@ -130,12 +150,18 @@ export class AudioTextChunk {
+@@ -130,12 +159,18 @@ export class AudioTextChunk {
      this.audio = audio;
      this.loading = false;
    }
@@ -1116,10 +1227,10 @@ index 619980c..73b34a4 100644
      vi.useRealTimers();
    });
 diff --git a/src/player/TTSPluginSettings.ts b/src/player/TTSPluginSettings.ts
-index 91e3eaf..fd40cb3 100644
+index 91e3eaf..7284ec9 100644
 --- a/src/player/TTSPluginSettings.ts
 +++ b/src/player/TTSPluginSettings.ts
-@@ -1,33 +1,75 @@
+@@ -1,33 +1,77 @@
 +import * as mobx from "mobx";
  import { action, observable } from "mobx";
 -import { SettingsMigration, TTSModelOptions } from "../models/tts-model";
@@ -1144,7 +1255,6 @@ index 91e3eaf..fd40cb3 100644
 +  safeGetSecret,
 +  withoutSecretValues,
 +} from "./secretSettings";
-+import { CommentHandling } from "../util/cleanMarkdown";
 +import {
 +  reconcileProfileKeys,
 +  withUsedNamesTaken,
@@ -1162,6 +1272,9 @@ index 91e3eaf..fd40cb3 100644
 +  InworldModelConfig &
 +  PollyModelConfig &
 +  KokoroModelConfig;
++
++/** Whether obsidian %% comments %% are read aloud */
++export type CommentHandling = "read" | "skip";
 +
  export type TTSPluginSettings = {
    modelProvider: ModelProvider;
@@ -1206,7 +1319,7 @@ index 91e3eaf..fd40cb3 100644
  
  export interface InworldModelConfig {
    /** the API key to use */
-@@ -74,6 +116,19 @@ export interface OpenAIModelConfig {
+@@ -74,6 +118,19 @@ export interface OpenAIModelConfig {
  /** Response formats supported by OpenAI-compatible TTS APIs */
  export type OpenAICompatResponseFormat = "mp3" | "wav" | "pcm";
  
@@ -1226,7 +1339,7 @@ index 91e3eaf..fd40cb3 100644
  export interface OpenAICompatModelConfig {
    /** the API key to use. Not required */
    openaicompat_apiKey: string;
-@@ -87,6 +142,10 @@ export interface OpenAICompatModelConfig {
+@@ -87,6 +144,10 @@ export interface OpenAICompatModelConfig {
    openaicompat_responseFormat: OpenAICompatResponseFormat;
    /** the generation speed to request from compatible TTS APIs. Defaults to 1. */
    openaicompat_generationSpeed: number;
@@ -1237,7 +1350,7 @@ index 91e3eaf..fd40cb3 100644
  }
  
  export interface ElevenLabsModelConfig {
-@@ -202,18 +261,34 @@ export const modelProviders = [
+@@ -202,18 +263,34 @@ export const modelProviders = [
    "fish",
    "inworld",
    "polly",
@@ -1272,7 +1385,7 @@ index 91e3eaf..fd40cb3 100644
    // gemini
    gemini_apiKey: "",
    gemini_ttsModel: "gemini-3.8-flash-lite-tts",
-@@ -236,9 +311,11 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+@@ -236,9 +313,11 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
    openaicompat_ttsVoice: "",
    openaicompat_responseFormat: "mp3",
    openaicompat_generationSpeed: 1,
@@ -1285,7 +1398,7 @@ index 91e3eaf..fd40cb3 100644
    elevenlabs_voice: "",
    elevenlabs_stability: 0.5,
    elevenlabs_similarity: 0.75,
-@@ -274,6 +351,10 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+@@ -274,6 +353,10 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
    polly_voiceId: "Joanna",
    polly_engine: "neural",
  
@@ -1296,7 +1409,7 @@ index 91e3eaf..fd40cb3 100644
    version: 2,
    audioFolder: "aloud",
    audioExportDestination: "download",
-@@ -281,6 +362,8 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+@@ -281,6 +364,8 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
  
  export interface PluginSettingsStoreOptions {
    onSettingsMigrated?: (migration: SettingsMigration) => void;
@@ -1305,7 +1418,7 @@ index 91e3eaf..fd40cb3 100644
  }
  
  export function migrateProviderSettings(
-@@ -311,6 +394,27 @@ export interface TTSPluginSettingsStore {
+@@ -311,6 +396,27 @@ export interface TTSPluginSettingsStore {
      settings: Partial<TTSPluginSettings>,
    ) => Promise<void>;
    setSpeed(speed: number): void;
@@ -1333,7 +1446,7 @@ index 91e3eaf..fd40cb3 100644
  }
  
  export async function pluginSettingsStore(
-@@ -318,18 +422,76 @@ export async function pluginSettingsStore(
+@@ -318,18 +424,76 @@ export async function pluginSettingsStore(
    saveData: (data: unknown) => Promise<void>,
    options?: PluginSettingsStoreOptions,
  ): Promise<TTSPluginSettingsStore> {
@@ -1411,7 +1524,7 @@ index 91e3eaf..fd40cb3 100644
            const error = await REGISTRY[
              store.settings.modelProvider
            ].validateConnection(store.settings);
-@@ -343,7 +505,7 @@ export async function pluginSettingsStore(
+@@ -343,7 +507,7 @@ export async function pluginSettingsStore(
          if (migrations.length === 0) {
            return [];
          }
@@ -1420,7 +1533,7 @@ index 91e3eaf..fd40cb3 100644
          for (const migration of migrations) {
            if (migration.notice) {
              options?.onSettingsMigrated?.(migration);
-@@ -354,19 +516,59 @@ export async function pluginSettingsStore(
+@@ -354,19 +518,59 @@ export async function pluginSettingsStore(
        updateSettings: async (
          update: Partial<TTSPluginSettings>,
        ): Promise<void> => {
@@ -1485,7 +1598,7 @@ index 91e3eaf..fd40cb3 100644
        },
        async updateModelSpecificSettings(
          provider: ModelProvider,
-@@ -391,11 +593,15 @@ export async function pluginSettingsStore(
+@@ -391,11 +595,15 @@ export async function pluginSettingsStore(
        settings: observable,
        apiKeyValid: observable,
        apiKeyError: observable,
@@ -1501,7 +1614,7 @@ index 91e3eaf..fd40cb3 100644
    await store.migrateSettings();
    return store;
  }
-@@ -426,6 +632,10 @@ const parsePluginSettings = (toParse: unknown): TTSPluginSettings => {
+@@ -426,6 +634,10 @@ const parsePluginSettings = (toParse: unknown): TTSPluginSettings => {
    if (data.version < 2) {
      data = migrateToVersion2(data);
    }
@@ -1514,47 +1627,100 @@ index 91e3eaf..fd40cb3 100644
  
 diff --git a/src/player/buildTrack.test.ts b/src/player/buildTrack.test.ts
 new file mode 100644
-index 0000000..b4a8ce4
+index 0000000..383f55c
 --- /dev/null
 +++ b/src/player/buildTrack.test.ts
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,130 @@
 +import { describe, it, expect } from "vitest";
 +import { buildTrack } from "./ActiveAudioText";
++import { AudioTextChunk } from "./AudioTextChunk";
++import { onMultiTextChanged } from "./onMultiTextChanged";
++import { CommentHandling } from "./TTSPluginSettings";
 +
-+function spokenChunks(text: string): string[] {
-+  const track = buildTrack({
-+    text,
-+    filename: "note.md",
-+    start: 0,
-+    end: text.length,
-+  });
-+  return track.chunks.map((chunk) => chunk.text.trim());
++function chunksOf(
++  text: string,
++  commentHandling?: CommentHandling,
++  chunkType?: "sentence" | "paragraph",
++): AudioTextChunk[] {
++  return buildTrack(
++    { text, filename: "note.md", start: 0, end: text.length },
++    chunkType,
++    commentHandling,
++  ).chunks;
++}
++
++function spoken(chunks: AudioTextChunk[]): string[] {
++  return chunks.map((chunk) => chunk.text.trim());
 +}
 +
 +describe("buildTrack", () => {
-+  it("keeps a multi-sentence comment together in one chunk", () => {
++  it("announces a comment once and reads its sentences separately", () => {
 +    const text =
-+      "First sentence here. %% Comment one. Comment two. %% Last sentence here.";
-+    expect(spokenChunks(text)).toEqual([
++      "First sentence here. %% The first comment sentence. The second comment sentence. %% Last sentence here.";
++    expect(spoken(chunksOf(text))).toEqual([
 +      "First sentence here.",
-+      "comment: Comment one. Comment two.",
++      "comment: The first comment sentence.",
++      "The second comment sentence.",
 +      "Last sentence here.",
 +    ]);
 +  });
 +
 +  it("drops skipped comments while keeping later chunks at their positions", () => {
 +    const text =
-+      "First sentence here. %% Hidden one. Hidden two. %% Last sentence here.";
-+    const track = buildTrack(
-+      { text, filename: "note.md", start: 0, end: text.length },
-+      "sentence",
-+      { comments: "skip" },
-+    );
-+    expect(track.chunks.map((chunk) => chunk.text.trim())).toEqual([
++      "First sentence here. %% Hidden sentence one. Hidden sentence two. %% Last sentence here.";
++    const chunks = chunksOf(text, "skip");
++    expect(spoken(chunks)).toEqual([
 +      "First sentence here.",
 +      "Last sentence here.",
 +    ]);
-+    expect(track.chunks[1].start).toEqual(text.indexOf(" Last"));
++    expect(chunks[1].start).toEqual(text.indexOf(" Last"));
++  });
++
++  it("treats an unclosed comment as running to the end", () => {
++    const text = "Visible sentence here. %% The rest is hidden.";
++    expect(spoken(chunksOf(text, "skip"))).toEqual(["Visible sentence here."]);
++  });
++
++  it("announces a comment whose delimiters are on their own lines", () => {
++    const text = "Before.\n\n%%\n\n# My heading\n\n%%\n\nAfter.";
++    expect(spoken(chunksOf(text, "read", "paragraph"))).toEqual([
++      "Before.",
++      "comment: My heading",
++      "After.",
++    ]);
++  });
++
++  it("announces a comment that starts with an image at its first words", () => {
++    const text = "Before.\n\n%%\n![[image.png]]\n\nHidden words.\n%%\n\nAfter.";
++    expect(spoken(chunksOf(text, "read", "paragraph"))).toEqual([
++      "Before.",
++      "comment: Hidden words.",
++      "After.",
++    ]);
++  });
++
++  it("says nothing for comments without speakable text", () => {
++    const text = "Before the comments. %%  %% %% ![[image.png]] %%";
++    expect(spoken(chunksOf(text))).toEqual(["Before the comments."]);
++  });
++
++  it("keeps text after %% in code when skipping comments", () => {
++    const text =
++      "Write `%%` around a comment. Next sentence here.\n\n```sh\nfirst command here.\n%%bash runs here.\n```\nAfter the code block.";
++    const all = chunksOf(text, "skip")
++      .map((chunk) => chunk.rawText)
++      .join("");
++    expect(all).toEqual(text);
++  });
++
++  it("still announces a comment after its text is edited", () => {
++    const text = "%% The first comment. %%";
++    const chunks = chunksOf(text);
++    onMultiTextChanged(
++      [{ position: text.indexOf("first "), type: "remove", text: "first " }],
++      chunks,
++    );
++    expect(spoken(chunks)).toEqual(["comment: The comment."]);
 +  });
 +
 +  it("reads embedded text in place, anchored to the embed in the note", () => {
@@ -1583,12 +1749,37 @@ index 0000000..b4a8ce4
 +      ["Outro sentence here.", 100 + to, 100 + text.length],
 +    ]);
 +  });
++
++  it("makes an empty track from only an embed of an empty note", () => {
++    const track = buildTrack({
++      text: "![[Empty]]",
++      filename: "note.md",
++      start: 0,
++      end: 10,
++      embeds: [{ from: 0, to: 10, text: "" }],
++    });
++    expect(track.chunks).toEqual([]);
++  });
 +});
 diff --git a/src/player/onMultiTextChanged.ts b/src/player/onMultiTextChanged.ts
-index 80c617f..6ed5b7d 100644
+index 80c617f..18c78e8 100644
 --- a/src/player/onMultiTextChanged.ts
 +++ b/src/player/onMultiTextChanged.ts
-@@ -31,11 +31,15 @@ export function onMultiTextChanged(
+@@ -1,4 +1,3 @@
+-import cleanMarkup from "../util/cleanMarkdown";
+ import { AudioTextChunk } from "./AudioTextChunk";
+ 
+ /**
+@@ -24,18 +23,20 @@ export function onMultiTextChanged(
+         if (isAffected) {
+           for (const [track, idx] of chunks.map((x, i) => [x, i] as const)) {
+             const isLast = idx === chunks.length - 1;
+-            const isAddAtVeryEnd = isLast && position === end;
++            const isAddAtVeryEnd =
++              isLast && position === end && !track.embedded;
+             const isTrackAffected = left < track.end || isAddAtVeryEnd;
+ 
+             if (isTrackAffected) {
                track.end += text.length;
                if (position < track.start) {
                  track.start += text.length;
@@ -1599,14 +1790,20 @@ index 80c617f..6ed5b7d 100644
                  const updatedText =
                    track.text.slice(0, split) + text + track.text.slice(split);
 -                const cleanedText = cleanMarkup(updatedText);
-+                const cleanedText = cleanMarkup(
-+                  updatedText,
-+                  track.cleanOptions,
-+                );
++                const cleanedText = track.clean(updatedText);
                  if (updatedText != track.rawText) {
                    track.rawText = updatedText;
                  }
-@@ -109,8 +113,9 @@ export function onMultiTextChanged(
+@@ -75,7 +76,7 @@ export function onMultiTextChanged(
+               const removedBefore = Math.max(0, track.start - left);
+               const removed = Math.min(
+                 right - Math.max(left, track.start),
+-                track.text.length,
++                track.end - track.start,
+               );
+               update = {
+                 updateType: "left",
+@@ -109,8 +110,9 @@ export function onMultiTextChanged(
              //     return `${x}: '${(track as any)[x]}' -> '${(updates as any)[x]}'`;
              //   }),
              // );
@@ -1614,7 +1811,7 @@ index 80c617f..6ed5b7d 100644
 -              const cleanedText = cleanMarkup(rawText);
 +            // embedded text isn't in the document, so only its range changes
 +            if (rawText !== undefined && !track.embedded) {
-+              const cleanedText = cleanMarkup(rawText, track.cleanOptions);
++              const cleanedText = track.clean(rawText);
  
                if (rawText != track.rawText) {
                  track.rawText = rawText;
@@ -2157,33 +2354,13 @@ index 034720e..b365f95 100644
  
    const unsupportedFormat: string = audio.format;
 diff --git a/src/util/cleanMarkdown.test.ts b/src/util/cleanMarkdown.test.ts
-index ce25235..bdf325c 100644
+index ce25235..247ed44 100644
 --- a/src/util/cleanMarkdown.test.ts
 +++ b/src/util/cleanMarkdown.test.ts
-@@ -189,6 +189,39 @@ This is the real content.`;
+@@ -189,6 +189,19 @@ This is the real content.`;
      expect(cleaned).toEqual("first and then second");
    });
  
-+  it("should read an obsidian comment with a comment prefix", () => {
-+    const md = "%% this is a comment %%";
-+    const cleaned = cleanMarkup(md);
-+    expect(cleaned).toEqual("comment: this is a comment");
-+  });
-+
-+  it("should drop obsidian comments when comments are skipped", () => {
-+    const md = "Before %% hidden note %% after";
-+    const cleaned = cleanMarkup(md, { comments: "skip" });
-+    expect(cleaned).toEqual("Before  after");
-+  });
-+
-+  it("should treat an unclosed obsidian comment as running to the end", () => {
-+    const md = "Visible text. %% the rest is hidden";
-+    expect(cleanMarkup(md)).toEqual(
-+      "Visible text. comment: the rest is hidden",
-+    );
-+    expect(cleanMarkup(md, { comments: "skip" })).toEqual("Visible text. ");
-+  });
-+
 +  it("should not speak obsidian block ids", () => {
 +    const md = "This sentence is the key block. ^key-block\nNext line";
 +    const cleaned = cleanMarkup(md);
@@ -2201,40 +2378,10 @@ index ce25235..bdf325c 100644
      const md = `---not frontmatter---
  Just some text with dashes`;
 diff --git a/src/util/cleanMarkdown.ts b/src/util/cleanMarkdown.ts
-index af2afe9..849300a 100644
+index af2afe9..7082c00 100644
 --- a/src/util/cleanMarkdown.ts
 +++ b/src/util/cleanMarkdown.ts
-@@ -4,12 +4,28 @@
-  * Has miscellaneous additions to support weird stuff like Better Bibtex Citekeys
-  *
-  * */
--export default function cleanMarkup(md: string) {
-+export type CommentHandling = "read" | "skip";
-+
-+export interface CleanMarkupOptions {
-+  /** How obsidian %% comments %% are spoken. Defaults to "read". */
-+  comments?: CommentHandling;
-+}
-+
-+export default function cleanMarkup(
-+  md: string,
-+  { comments = "read" }: CleanMarkupOptions = {},
-+) {
-   let output = md || "";
- 
-   // First, remove frontmatter (must be done before other transformations)
-   output = removeFrontMatter(output);
- 
-+  // Read obsidian %% comments %% with a spoken prefix, or drop them.
-+  // Like obsidian, an unclosed %% comments out the rest of the text.
-+  output = output.replace(/%%([\s\S]*?)(?:%%|$)/g, (_, comment: string) =>
-+    comments === "skip" ? "" : `comment: ${comment.trim()}`,
-+  );
-+
-   // Convert LaTeX math to speakable text (before other markdown processing
-   // since $ can interfere with emphasis regexes)
-   output = output.replace(/\$\$([\s\S]*?)\$\$/g, (_, m) => cleanMath(m));
-@@ -46,6 +62,8 @@ export default function cleanMarkup(md: string) {
+@@ -46,6 +46,8 @@ export default function cleanMarkup(md: string) {
          .replace(/^#/, "")
          .replace("#", ", "),
      )
@@ -2243,17 +2390,31 @@ index af2afe9..849300a 100644
      // Remove blockquotes
      .replace(/^(\n)?\s{0,3}>\s?/gm, "$1")
      // .replace(/(^|\n)\s{0,3}>\s?/g, '\n\n')
+@@ -97,6 +99,12 @@ export default function cleanMarkup(md: string) {
+   return output;
+ }
+ 
++/** Cleans a piece of an obsidian %% comment %% */
++export function cleanComment(md: string, announce: boolean): string {
++  const text = cleanMarkup(md.replace(/^%%|%%$/g, "")).trim();
++  return text && announce ? `comment: ${text}` : text;
++}
++
+ /**
+  * Removes frontmatter blocks from markdown documents.
+  * Handles YAML frontmatter (---) at the beginning of a document.
 diff --git a/src/util/expandEmbeds.test.ts b/src/util/expandEmbeds.test.ts
 new file mode 100644
-index 0000000..e5366c1
+index 0000000..a77cf28
 --- /dev/null
 +++ b/src/util/expandEmbeds.test.ts
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,98 @@
 +import { describe, it, expect } from "vitest";
 +import { EmbedLookup, expandEmbeds } from "./expandEmbeds";
 +
 +function lookupFrom(notes: Record<string, string>): EmbedLookup {
-+  return async (link) => notes[link] ?? null;
++  return async (link) =>
++    link in notes ? { text: notes[link], path: `${link}.md` } : null;
 +}
 +
 +describe("expandEmbeds", () => {
@@ -2289,6 +2450,51 @@ index 0000000..e5366c1
 +    ]);
 +  });
 +
++  it("recognizes a cycle through links written differently", async () => {
++    const embeds = await expandEmbeds("![[Cycle A]]", async () => ({
++      text: "This is A. ![[cycle a.md|again]]",
++      path: "Cycle A.md",
++    }));
++    expect(embeds.map((embed) => embed.text)).toEqual(["This is A. "]);
++  });
++
++  it("resolves links in an embedded note from that note", async () => {
++    const embeds = await expandEmbeds(
++      "![[Source]]",
++      async (link, sourcePath) =>
++        link === "#Details"
++          ? { text: `details of ${sourcePath}`, path: "Source.md" }
++          : { text: "Hello, ![[#Details]]", path: "Source.md" },
++    );
++    expect(embeds.map((embed) => embed.text)).toEqual([
++      "Hello, details of Source.md",
++    ]);
++  });
++
++  it("leaves escaped embeds untouched", async () => {
++    const embeds = await expandEmbeds(
++      "\\![[Source]]",
++      lookupFrom({ Source: "Hello." }),
++    );
++    expect(embeds).toEqual([]);
++  });
++
++  it("leaves embeds that can't be read as they are", async () => {
++    const embeds = await expandEmbeds(
++      "![[image.png]] ![[Source]]",
++      lookupFrom({ Source: "Hello ![[image.png]]" }),
++    );
++    expect(embeds.map((embed) => embed.text)).toEqual(["Hello ![[image.png]]"]);
++  });
++
++  it("finds an embed after an unclosed one", async () => {
++    const embeds = await expandEmbeds(
++      "![[unclosed\n![[Source]]",
++      lookupFrom({ Source: "Hello." }),
++    );
++    expect(embeds.map((embed) => embed.text)).toEqual(["Hello."]);
++  });
++
 +  it("leaves embeds inside comments untouched, as obsidian doesn't render them", async () => {
 +    const text = "Before %% ![[Source]] %% after";
 +    const embeds = await expandEmbeds(text, lookupFrom({ Source: "Hello." }));
@@ -2303,15 +2509,28 @@ index 0000000..e5366c1
 +});
 diff --git a/src/util/expandEmbeds.ts b/src/util/expandEmbeds.ts
 new file mode 100644
-index 0000000..40e88c9
+index 0000000..50a425d
 --- /dev/null
 +++ b/src/util/expandEmbeds.ts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,105 @@
++import { findUnrendered } from "./findUnrendered";
++
++/** The markdown an embed shows, and the path of the note it's in */
++export interface EmbeddedText {
++  text: string;
++  path: string;
++}
++
 +/**
-+ * Returns the markdown text an embed link points to, or null when the target
-+ * can't be read aloud (missing note, image, PDF, and so on).
++ * Reads what an embed link points to, or null when it can't be read aloud
++ * (missing note, image, PDF, and so on). `sourcePath` is the note containing
++ * the link when that is itself an embedded note, since links such as
++ * `#heading` and relative paths are relative to it.
 + */
-+export type EmbedLookup = (link: string) => Promise<string | null>;
++export type EmbedLookup = (
++  link: string,
++  sourcePath?: string,
++) => Promise<EmbeddedText | null>;
 +
 +/** An embed in a text, with the text it should be read as */
 +export interface ResolvedEmbed {
@@ -2323,24 +2542,25 @@ index 0000000..40e88c9
 +  text: string;
 +}
 +
-+const EMBED_PATTERN = /!\[\[([^\]]+)\]\]/g;
-+// Where obsidian shows embeds as text: a fenced block (to its closing fence, or
-+// the end of the text), inline code, or a %% comment %% (unclosed runs to the end)
-+const UNRENDERED_PATTERN =
-+  /^(```|~~~)[\s\S]*?(?:^\1|(?![\s\S]))|`[^`\n]+`|%%[\s\S]*?(?:%%|(?![\s\S]))/gm;
++// Escaped characters match too, without a link, so that \![[text]] isn't an embed
++const EMBED_PATTERN = /\\.|!\[\[([^[\]\n]+)\]\]/g;
 +
 +/** The text's ![[embeds]], skipping any inside code or comments */
 +function embedMatches(text: string): RegExpMatchArray[] {
-+  const unrendered = [...text.matchAll(UNRENDERED_PATTERN)].map((match) => ({
-+    from: match.index!,
-+    to: match.index! + match[0].length,
-+  }));
++  const unrendered = findUnrendered(text);
 +  return [...text.matchAll(EMBED_PATTERN)].filter(
 +    (match) =>
++      match[1] !== undefined &&
 +      !unrendered.some(
 +        ({ from, to }) => match.index! >= from && match.index! < to,
 +      ),
 +  );
++}
++
++/** Identifies the note, heading, or block that a link was resolved to */
++function targetKey(link: string, path: string): string {
++  const [, subpath = ""] = link.split("|")[0].split(/#(.*)/);
++  return `${path}#${subpath.trim().toLowerCase()}`;
 +}
 +
 +/** Finds the ![[embeds]] in a text and resolves each through the lookup */
@@ -2351,11 +2571,15 @@ index 0000000..40e88c9
 +  const embeds: ResolvedEmbed[] = [];
 +  for (const match of embedMatches(text)) {
 +    const embedded = await lookup(match[1]);
-+    if (embedded !== null) {
++    if (embedded) {
 +      embeds.push({
 +        from: match.index!,
 +        to: match.index! + match[0].length,
-+        text: await inlineEmbeds(embedded, lookup, new Set([match[1]])),
++        text: await inlineEmbeds(
++          embedded,
++          lookup,
++          new Set([targetKey(match[1], embedded.path)]),
++        ),
 +      });
 +    }
 +  }
@@ -2363,12 +2587,13 @@ index 0000000..40e88c9
 +}
 +
 +/**
-+ * Replaces each resolvable embed in a text with its (recursively expanded) text.
-+ * `ancestors` holds the links being expanded around this text, so an embed that
-+ * leads back to one of them is dropped instead of recursing forever.
++ * Replaces each resolvable embed in an embedded text with its (recursively
++ * expanded) text. `ancestors` holds the targets being expanded around this text,
++ * so an embed that leads back to one of them is dropped instead of recursing
++ * forever.
 + */
 +async function inlineEmbeds(
-+  text: string,
++  { text, path }: EmbeddedText,
 +  lookup: EmbedLookup,
 +  ancestors: Set<string>,
 +): Promise<string> {
@@ -2377,17 +2602,109 @@ index 0000000..40e88c9
 +  for (const match of embedMatches(text)) {
 +    output += text.slice(lastIndex, match.index);
 +    lastIndex = match.index! + match[0].length;
-+    const link = match[1];
-+    if (ancestors.has(link)) {
++    const embedded = await lookup(match[1], path);
++    if (!embedded) {
++      output += match[0];
 +      continue;
 +    }
-+    const embedded = await lookup(link);
-+    output +=
-+      embedded === null
-+        ? match[0]
-+        : await inlineEmbeds(embedded, lookup, new Set([...ancestors, link]));
++    const key = targetKey(match[1], embedded.path);
++    if (!ancestors.has(key)) {
++      output += await inlineEmbeds(
++        embedded,
++        lookup,
++        new Set([...ancestors, key]),
++      );
++    }
 +  }
 +  return output + text.slice(lastIndex);
++}
+diff --git a/src/util/findUnrendered.test.ts b/src/util/findUnrendered.test.ts
+new file mode 100644
+index 0000000..f1ddb45
+--- /dev/null
++++ b/src/util/findUnrendered.test.ts
+@@ -0,0 +1,43 @@
++import { describe, it, expect } from "vitest";
++import { findUnrendered } from "./findUnrendered";
++
++describe("findUnrendered", () => {
++  it.each([
++    ["a comment", "a %% b %% c", ["comment:%% b %%"]],
++    ["an unclosed comment", "a %% b\n\nc", ["comment:%% b\n\nc"]],
++    ["inline code", "a `%%` b", ["code:`%%`"]],
++    ["double-backtick code", "a `` `x` `` b", ["code:`` `x` ``"]],
++    ["unpaired backticks", "a ` b %% c %%", ["comment:%% c %%"]],
++    ["a link target", "[a](https://x.com/%%) b", []],
++    ["a link with parentheses", "[a](https://x.com/b_(c)/%%) d", []],
++    ["an escaped comment", "a \\%% b `%%`", ["code:`%%`"]],
++    ["escaped backticks", "\\` %% a %% \\`", ["comment:%% a %%"]],
++    ["backticks in two paragraphs", "`\n\n%% a %%\n`", ["comment:%% a %%"]],
++    ["frontmatter", '---\na: "%%"\n---\n%% b %%', ["comment:%% b %%"]],
++    ["a fence", "```sh\n%%\n```\nb", ["code:```sh\n%%\n```"]],
++    ["a CRLF fence", "```\r\n%%\r\n```\r\nb", ["code:```\r\n%%\r\n```"]],
++    ["an unclosed fence", "~~~\n%%\nb", ["code:~~~\n%%\nb"]],
++    [
++      "an indented fence",
++      "- a\n  ```\n  %%\n  ```\nb",
++      ["code:  ```\n  %%\n  ```"],
++    ],
++    [
++      "a longer fence",
++      "````\n```\n%%\n```\n````\nb",
++      ["code:````\n```\n%%\n```\n````"],
++    ],
++    [
++      "one-line triple backticks",
++      "```a```\nb %% c %%",
++      ["code:```a```", "comment:%% c %%"],
++    ],
++    ["code inside a comment", "%% `a` %% b", ["comment:%% `a` %%"]],
++  ])("finds %s", (_, text, expected) => {
++    expect(
++      findUnrendered(text).map(
++        ({ kind, from, to }) => `${kind}:${text.slice(from, to)}`,
++      ),
++    ).toEqual(expected);
++  });
++});
+diff --git a/src/util/findUnrendered.ts b/src/util/findUnrendered.ts
+new file mode 100644
+index 0000000..4d6df53
+--- /dev/null
++++ b/src/util/findUnrendered.ts
+@@ -0,0 +1,33 @@
++export interface UnrenderedRange {
++  kind: "code" | "comment";
++  from: number;
++  to: number;
++}
++
++const FRONTMATTER_PATTERN = /^---[ \t]*\r?\n[\s\S]*?\n---[ \t]*(?:\r?\n|$)/;
++
++// In one left-to-right pass, so that whichever starts first wins:
++//   1. escaped characters and link targets, where nothing below can start
++//   2. a fenced block, to its closing fence or the end of the text
++//   3. an inline code span, within its paragraph
++//   4. backticks without a partner
++//   5. an obsidian %% comment %%, where an unclosed one runs to the end
++const UNRENDERED_PATTERN =
++  /\\.|\]\((?:[^()\s]|\([^()\s]*\))*|(^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}(?=[^`\n]*$)|~{3,}).*(?:[\r\n][\s\S]*?(?:^[ \t>]*\2[`~]*[ \t]*$|(?![\s\S]))|(?![\s\S])))|((`+)(?!\n[ \t]*\r?\n)[^`](?:(?:(?!\n[ \t]*\r?\n)[\s\S])*?[^`])?\4(?!`))|`+|(%%[\s\S]*?(?:%%|(?![\s\S])))/gm;
++
++/** Finds the code and %% comments %% in a markdown text, in order */
++export function findUnrendered(text: string): UnrenderedRange[] {
++  const ranges: UnrenderedRange[] = [];
++  const bodyStart = text.match(FRONTMATTER_PATTERN)?.[0].length ?? 0;
++  for (const match of text.slice(bodyStart).matchAll(UNRENDERED_PATTERN)) {
++    const [whole, fence, , span, , comment] = match;
++    if (fence || span || comment) {
++      ranges.push({
++        kind: comment ? "comment" : "code",
++        from: bodyStart + match.index!,
++        to: bodyStart + match.index! + whole.length,
++      });
++    }
++  }
++  return ranges;
 +}
 diff --git a/src/util/wordTiming.test.ts b/src/util/wordTiming.test.ts
 new file mode 100644

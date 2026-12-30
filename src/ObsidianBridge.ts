@@ -662,8 +662,10 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
     text: string,
     start: number,
   ) {
-    const sourcePath = file?.path ?? "";
-    expandEmbeds(text, (link) => readEmbed(this.app, link, sourcePath))
+    const notePath = file?.path ?? "";
+    expandEmbeds(text, (link, sourcePath = notePath) =>
+      readEmbed(this.app, link, sourcePath),
+    )
       .catch((ex) => {
         console.error("Couldn't read embedded notes", ex);
         return [];

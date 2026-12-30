@@ -1,4 +1,5 @@
 import { App, parseLinktext, resolveSubpath } from "obsidian";
+import { EmbeddedText } from "open-tts";
 
 /**
  * Reads the markdown an ![[embed]] shows: a whole note without its frontmatter,
@@ -9,7 +10,7 @@ export async function readEmbed(
   app: App,
   link: string,
   sourcePath: string,
-): Promise<string | null> {
+): Promise<EmbeddedText | null> {
   const { path, subpath } = parseLinktext(link.split("|")[0]);
   const file = app.metadataCache.getFirstLinkpathDest(path, sourcePath);
   if (!file || file.extension !== "md") {
@@ -20,9 +21,12 @@ export async function readEmbed(
   if (subpath) {
     const resolved = cache ? resolveSubpath(cache, subpath) : null;
     return resolved
-      ? content.slice(resolved.start.offset, resolved.end?.offset)
+      ? {
+          text: content.slice(resolved.start.offset, resolved.end?.offset),
+          path: file.path,
+        }
       : null;
   }
   const frontmatterEnd = cache?.frontmatterPosition?.end.offset;
-  return frontmatterEnd === undefined ? content : content.slice(frontmatterEnd);
+  return { text: content.slice(frontmatterEnd ?? 0), path: file.path };
 }
