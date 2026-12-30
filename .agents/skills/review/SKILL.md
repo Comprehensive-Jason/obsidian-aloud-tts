@@ -44,13 +44,13 @@ This is shorthand, not a parser. Read intent.
 
 Before inspecting individual hunks, evaluate the shape of the change from the file list and callers:
 
-1. **Group touched files by layer:** provider implementation, core (`open-tts` settings, cache, loader, player), shared UI (`packages/ui`), platform bridge (`packages/obsidian`, `packages/web`), tests, and docs.
+1. **Group touched files by layer:** Obsidian plugin orchestration (`src/`, `main.ts`), Obsidian UI and styles (`src/components/`, `styles.css`), `open-tts` dependency updates, tests, and docs.
 2. **Check integration boundaries:** For every core or shared UI file touched by a provider or integration change, write a one-line justification. Check the diff for concrete provider imports, provider ID comparisons, or provider-specific copy outside documented registration points (`architecture-docs/adding-a-provider.md`). Ask what shared functions would need another edit if a second provider adopted the same capability tomorrow.
 3. **Check ownership and choke points:** For any cross-cutting behavior (migration, validation, secret resolution, notices), list every trigger site and state mutation, and verify whether one existing choke point covers all paths without leaking into cache lookups, playback, or rendering.
 4. **Trace compatibility:** For settings, storage, Obsidian API, or transport changes, trace four real scenarios against the code:
    - Existing installs upgrading from the previous release's `data.json`.
    - `data.json` syncing across devices running mixed Obsidian versions, plugin versions, or operating systems (including per-device state such as keychains).
-   - Obsidian versions older than any newly used API (`minAppVersion`) and `@open-tts/web`.
+   - Obsidian versions older than any newly used API (`minAppVersion`) and declarative vs legacy settings tabs (`getSettingDefinitions()` vs `display()`).
    - Locked, unavailable, or failing optional host services (OS keychains, clipboard, WebKit audio/WebSocket limits).
    Also check every compatibility fallback in the diff: name the released writer or sync scenario that produces it, or mark it for removal.
 
@@ -87,5 +87,5 @@ Otherwise, list numbered findings with:
 When `--fix` is requested:
 1. Apply only the `blocker`, `major`, and `cut` items you verified against the codebase.
 2. Re-check `git diff --stat` to confirm the diff got smaller, flatter, or stayed tightly bounded to real fixes.
-3. Run `pnpm lint && pnpm format:check && pnpm test && pnpm build`.
+3. Run `npm run lint && npm run format:check && npm run test && npm run build`.
 4. Report what changed, what was cut, and whether live `local-qa` is still needed.

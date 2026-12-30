@@ -1,0 +1,780 @@
+import { EditorView } from "@codemirror/view";
+import * as mobx from "mobx";
+import {
+  App,
+  Editor,
+  MarkdownFileInfo,
+  MarkdownView,
+  Modal,
+  Notice,
+  Setting,
+  TFile,
+  View,
+  WorkspaceLeaf,
+  loadPdfJs,
+} from "obsidian";
+import * as React from "react";
+import { createRoot, Root } from "react-dom/client";
+import { IsPlaying } from "./components/ObsidianIsPlaying";
+import { PdfText, buildPdfText, firstVisibleSpan } from "./PdfText";
+import { AudioStore, TTSErrorInfo, expandEmbeds } from "open-tts";
+import { readEmbed } from "./util/readEmbed";
+import {
+  firstVisibleOffset,
+  isReadingView,
+  selectedSourceRange,
+} from "./reading/readingSections";
+import { hashString } from "open-tts";
+import { TTSPluginSettingsStore } from "open-tts";
+import { TTSEditorBridge } from "open-tts/ui";
+
+export interface ObsidianBridgeSpecifics {
+  activeObsidianEditor: Editor | undefined;
+}
+
+export interface ObsidianBridge
+  extends TTSEditorBridge,
+    ObsidianBridgeSpecifics {
+  canPlayDetachedAudio: boolean;
+  // Obsidian-specific methods beyond the shared interface
+  triggerSelection: (
+    file: TFile | null,
+    editor: Editor,
+    options?: { extendShort?: boolean },
+  ) => void;
+  playDetached: (
+    text: string,
+    filename?: string,
+    start?: number,
+    leaf?: WorkspaceLeaf,
+  ) => void;
+  playSelection: () => void;
+  hasOtherTextInFocus: () => boolean;
+  playClipboard: () => Promise<void>;
+  onEditorClosed: (editor: EditorView) => void;
+}
+
+interface PdfTextContent {
+  items: unknown[];
+}
+
+interface PdfPage {
+  getTextContent: () => Promise<PdfTextContent>;
+}
+
+interface PdfDocument {
+  numPages: number;
+  getPage: (pageNumber: number) => Promise<PdfPage>;
+  destroy?: () => Promise<void> | void;
+}
+
+interface PdfDocumentLoadingTask {
+  promise: Promise<PdfDocument>;
+}
+
+interface PdfJs {
+  getDocument: (source: { data: Uint8Array }) => PdfDocumentLoadingTask;
+}
+
+type PdfFileView = {
+  file: TFile | null;
+  leaf?: WorkspaceLeaf;
+  getViewType: () => string;
+  containerEl?: HTMLElement;
+  contentEl?: HTMLElement;
+};
+
+/** observable class for obsidian related implementation to activate audio */
+export class ObsidianBridgeImpl implements ObsidianBridge {
+  // the editor that was last interacted with for playing audio.
+  active: MarkdownFileInfo | null = null;
+  activeEditorView: MarkdownView | null;
+  activeFilename: string | null = null;
+  activeObsidianEditor: Editor | undefined = undefined;
+  // the focused editor, or last focused editor if none
+  focusedEditorView: MarkdownView | null = null;
+
+  isDetachedAudio: boolean = false;
+  activeViewType: string | null = null;
+  private _playingIconRoot: Root | null = null;
+  private _playingIconEl: HTMLElement | null = null;
+  // the tab detached audio plays from, such as a PDF's
+  private _detachedLeaf: WorkspaceLeaf | null = null;
+  get detachedAudio(): boolean {
+    return this.isDetachedAudio;
+  }
+  get canPlayDetachedAudio(): boolean {
+    return this.activeViewType === "pdf";
+  }
+
+  get focusedEditor(): EditorView | undefined {
+    // @ts-expect-error
+    const editor = this.focusedEditorView?.editor?.cm as EditorView | undefined;
+    return editor || undefined;
+  }
+  get activeEditor(): EditorView | undefined {
+    // @ts-expect-error
+    const editor = this.active?.editor?.cm as EditorView | undefined;
+    return editor || undefined;
+  }
+
+  constructor(
+    private app: App,
+    private audio: AudioStore,
+    private settings: TTSPluginSettingsStore,
+  ) {
+    mobx.makeObservable(this, {
+      active: mobx.observable.ref,
+      activeEditor: mobx.computed,
+      activeObsidianEditor: mobx.observable.ref,
+      activeViewType: mobx.observable,
+      canPlayDetachedAudio: mobx.computed,
+      detachedAudio: mobx.computed,
+      focusedEditorView: mobx.observable.ref,
+      isDetachedAudio: mobx.observable,
+      _setFocusedEditor: mobx.action,
+      _setActiveEditor: mobx.action,
+      onEditorClosed: mobx.action,
+      _syncActiveViewType: mobx.action,
+      _onLayoutChange: mobx.action,
+      _onFileOpen: mobx.action,
+      playDetached: mobx.action,
+    });
+    this.app.workspace.on("active-leaf-change", this._setFocusedEditor);
+    this._setFocusedEditor();
+    this.app.workspace.on("layout-change", this._onLayoutChange);
+    this.app.workspace.on("file-open", this._onFileOpen);
+  }
+  isMobile: () => boolean = () => {
+    // docs show this... types do not https://docs.obsidian.md/Plugins/Getting+started/Mobile+development
+    // @ts-expect-error
+    return this.app.isMobile;
+  };
+
+  saveDocumentAudio: () => Promise<void> = async () => {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view) {
+      new Notice("Open a note first to save its audio.");
+      return;
+    }
+    const text = view.editor.getValue();
+    if (!text.trim()) {
+      new Notice("No text in the current note to convert.");
+      return;
+    }
+    const baseName =
+      view.file?.basename?.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 60) ||
+      "aloud-document";
+    const hash = hashString(text, 32).toString(16).slice(0, 8);
+    const filename = `${baseName}-${hash}.mp3`;
+
+    const destination = this.settings.settings.audioExportDestination;
+    let mode: "vault" | "download" =
+      destination === "vault" ? "vault" : "download";
+    if (destination === "prompt") {
+      const choice = await openExportDestinationModal(this.app);
+      if (!choice) return;
+      mode = choice;
+    }
+
+    new Notice("Generating audio, this may take some time…");
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await this.audio.exportAudio(text);
+    } catch (ex) {
+      if (ex instanceof DOMException && ex.name === "AbortError") {
+        new Notice("Audio export cancelled");
+        return;
+      }
+      if (
+        ex instanceof TTSErrorInfo &&
+        ex.ttsErrorCode() === "missing_secret"
+      ) {
+        return;
+      }
+      console.error("Couldn't generate audio for document!", ex);
+      new Notice("Failed to generate audio");
+      return;
+    }
+
+    try {
+      if (mode === "vault") {
+        const folder = this.settings.settings.audioFolder;
+        const vaultPath = `${folder}/${filename}`;
+        await this.app.vault.adapter.mkdir(folder);
+        await this.app.vault.adapter.writeBinary(vaultPath, bytes);
+        new Notice(`Saved ${vaultPath}`);
+      } else {
+        triggerBrowserDownload(bytes, filename);
+        new Notice(`Downloaded ${filename}`);
+      }
+    } catch (ex) {
+      console.error("Couldn't save audio!", ex);
+      new Notice("Failed to save audio file");
+    }
+  };
+
+  exportAudio: (text: string, replaceSelection: boolean) => Promise<void> =
+    async (text, replaceSelection) => {
+      if (!text.trim()) {
+        new Notice("No text to export");
+        return;
+      }
+      const hash = hashString(text, 32).toString(16);
+      const prefix = text
+        .replace(/\s/g, "-")
+        .replace(/[^a-zA-Z0-9_-]/g, "")
+        .slice(0, 20)
+        .replace(/-+$/, "");
+      const filename = `${this.settings.settings.audioFolder}/${prefix}-${hash}.mp3`;
+
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+
+      const editor = view?.editor;
+      const finalReplacement = `![[${filename}]]\n`;
+      const loadingReplacement = `<loading file="${filename}" />\n`;
+      if (editor) {
+        if (replaceSelection) {
+          editor.replaceSelection(loadingReplacement);
+        } else {
+          // Insert the exported audio on a new line below the selected line
+          const selectionEnd = editor.getCursor("to");
+          const lineBelowSelection = selectionEnd.line + 1;
+
+          if (lineBelowSelection < editor.lineCount()) {
+            const insertPosition = { line: lineBelowSelection, ch: 0 };
+
+            editor.replaceRange(
+              loadingReplacement,
+              insertPosition,
+              insertPosition,
+            );
+          } else {
+            const endOfLine = {
+              line: selectionEnd.line,
+              ch: editor.getLine(selectionEnd.line).length,
+            };
+
+            editor.replaceRange(
+              `\n${loadingReplacement}`,
+              endOfLine,
+              endOfLine,
+            );
+          }
+        }
+      }
+
+      function removeLoadingState(finalReplacement: string) {
+        if (editor) {
+          const doc = editor.getValue();
+          const escapedLoadingReplacement = loadingReplacement.replace(
+            /[.*+?^${}()|[\]\\]/g,
+            "\\$&",
+          );
+          const match = doc.match(new RegExp(escapedLoadingReplacement));
+          if (match) {
+            const start = doc.indexOf(match[0]);
+            const end = start + match[0].length;
+            editor.replaceRange(
+              finalReplacement,
+              editor.offsetToPos(start),
+              editor.offsetToPos(end),
+            );
+          }
+        }
+      }
+      try {
+        new Notice(`Exporting ${filename}, this may take some time`);
+        const contents = await this.audio.exportAudio(text);
+        await this.app.vault.adapter.mkdir(this.settings.settings.audioFolder);
+        await this.app.vault.adapter.writeBinary(filename, contents);
+        removeLoadingState(finalReplacement);
+        new Notice(`Exported ${filename}`);
+      } catch (ex) {
+        removeLoadingState("");
+        if (
+          ex instanceof TTSErrorInfo &&
+          ex.ttsErrorCode() === "missing_secret"
+        ) {
+          return;
+        }
+        console.error("Couldn't export audio!", ex);
+        new Notice("Failed to export audio");
+      }
+    };
+
+  _setActiveEditor = () => {
+    this._syncActiveViewType();
+    this.isDetachedAudio = false;
+    this.active = this.app.workspace?.activeEditor || null;
+    this.activeEditorView =
+      this.app.workspace.getActiveViewOfType(MarkdownView);
+    // the playing editor, which may be a hover editor rather than the view
+    this.activeObsidianEditor =
+      this.active?.editor || this.activeEditorView?.editor || undefined;
+
+    this.activeFilename = this.active?.file?.name || null;
+
+    this._attachPlayingIcon(this.activeEditorView?.leaf);
+  };
+
+  /** Shows the playing icon on the tab of the leaf being played, if any. */
+  _attachPlayingIcon(
+    leaf: (WorkspaceLeaf & { tabHeaderEl?: HTMLElement }) | undefined,
+  ) {
+    // Unmount previous React root before creating a new one
+    if (this._playingIconRoot) {
+      this._playingIconRoot.unmount();
+      this._playingIconRoot = null;
+    }
+    this._playingIconEl?.remove();
+    this._playingIconEl = null;
+
+    const tabElement = leaf?.tabHeaderEl;
+
+    if (tabElement) {
+      const inner = tabElement.querySelector(".workspace-tab-header-inner");
+      if (inner) {
+        inner.querySelector(".tts-tab-playing-icon")?.remove();
+        const iconSpan = createSpan({ cls: "tts-tab-playing-icon" });
+        this._playingIconRoot = createRoot(iconSpan);
+        this._playingIconRoot.render(
+          React.createElement(IsPlaying, {
+            audio: this.audio,
+            bridge: this,
+            // undefined while detached audio plays, which matches activeEditor
+            editor: this.activeEditor,
+            className: "tts-toolbar-icon",
+          }),
+        );
+        inner.prepend(iconSpan);
+        this._playingIconEl = iconSpan;
+      }
+    }
+  }
+
+  /**
+   * Closes the player when the editor it plays in is destroyed, such as a
+   * closed hover editor, so the next play starts from the focused editor
+   * instead of resuming text that is no longer on screen.
+   */
+  onEditorClosed = (editor: EditorView): void => {
+    if (editor !== this.activeEditor) {
+      return;
+    }
+    this.audio.closePlayer();
+    this.active = null;
+    this.activeObsidianEditor = undefined;
+  };
+
+  _onFileOpen = () => {
+    this._syncActiveViewType();
+    const f = this.activeEditorView?.file;
+    if (f && f.name !== this.activeFilename) {
+      // if current window was replaced
+      this.active = null;
+      this.activeEditorView = null;
+      this.activeFilename = null;
+    }
+  };
+
+  _onLayoutChange = () => {
+    this._syncActiveViewType();
+    if (this.isDetachedAudio) {
+      // pause detached audio when its own tab closes; clipboard audio has none
+      if (this._detachedLeaf && !this._isLeafOpen(this._detachedLeaf)) {
+        this.audio.activeText?.pause();
+      }
+      return;
+    }
+    // pause the current editor when its window closes
+    const didMatch = this.app.workspace
+      .getLeavesOfType("markdown")
+      .some((leaf) => leaf.view === this.activeEditorView);
+    if (!didMatch) {
+      this.audio.activeText?.pause();
+    } else {
+      // keep the file up to date in case this was triggered by a file rename
+      this.activeFilename = this.active?.file?.name || null;
+    }
+  };
+
+  private _isLeafOpen(leaf: WorkspaceLeaf): boolean {
+    let open = false;
+    this.app.workspace.iterateAllLeaves((each) => {
+      open ||= each === leaf;
+    });
+    return open;
+  }
+
+  _setFocusedEditor = () => {
+    this._syncActiveViewType();
+    this.focusedEditorView =
+      this.app.workspace.getActiveViewOfType(MarkdownView) ||
+      this.focusedEditorView; // is sticky
+  };
+
+  _syncActiveViewType = () => {
+    this.activeViewType =
+      this.app.workspace.getActiveViewOfType(View)?.getViewType() || null;
+  };
+
+  destroy: () => void = () => {
+    this.app.workspace?.off("active-leaf-change", this._setFocusedEditor);
+    this.app.workspace?.off("layout-change", this._onLayoutChange);
+    this.app.workspace?.off("file-open", this._onFileOpen);
+    if (this._playingIconRoot) {
+      this._playingIconRoot.unmount();
+      this._playingIconRoot = null;
+    }
+    this._playingIconEl?.remove();
+    this._playingIconEl = null;
+  };
+
+  async playClipboard(): Promise<void> {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        new Notice("No text found in clipboard");
+        return;
+      }
+      this.playDetached(text);
+    } catch (ex) {
+      console.error("Failed to play clipboard audio", ex);
+      new Notice("Failed to get data from clipboard");
+    }
+  }
+
+  /**
+   * `start` is where `text` begins in its document, when it's part of one, and
+   * `leaf` is the tab being played, such as a PDF view's.
+   */
+  playDetached(
+    text: string,
+    filename?: string,
+    start = 0,
+    leaf?: WorkspaceLeaf,
+  ): void {
+    if (!text.trim()) {
+      new Notice("No text selected to speak");
+      return;
+    }
+    this.isDetachedAudio = true;
+    // the last played note's editor no longer plays this text
+    this.active = null;
+    this.activeObsidianEditor = undefined;
+    this._detachedLeaf = leaf || null;
+    this._attachPlayingIcon(leaf);
+    void this.audio
+      .startPlayer({
+        filename: filename || text.slice(0, 20),
+        text,
+        start,
+        end: start + text.length,
+      })
+      .catch((ex) => {
+        console.error("Couldn't start player!", ex);
+        mobx.runInAction(() => {
+          this.isDetachedAudio = false;
+        });
+        new Notice("Failed to start audio");
+      });
+  }
+
+  playSelection(): void {
+    const pdfView = this.getActivePdfView();
+    if (pdfView) {
+      void this.playPdfSelectionOrDocument(pdfView);
+      return;
+    }
+
+    const target = this.playTarget();
+    const focused = this.focusedEditorView;
+    if (focused && target === focused && isReadingView(focused)) {
+      this.triggerReadingSelection(focused);
+    } else if (target?.editor) {
+      this.triggerSelection(target.file, target.editor);
+    } else {
+      new Notice("Focus a file or select some text first to play");
+    }
+  }
+
+  /** Whether playSelection would play something other than the loaded text. */
+  hasOtherTextInFocus(): boolean {
+    const pdfView = this.getActivePdfView();
+    if (pdfView) {
+      return (
+        !this.isDetachedAudio ||
+        this.audio.activeText?.audio.filename !== pdfView.file?.path
+      );
+    }
+    // @ts-expect-error
+    const editor = this.playTarget()?.editor?.cm as EditorView | undefined;
+    if (!editor) {
+      return false;
+    }
+    return this.isDetachedAudio || editor !== this.activeEditor;
+  }
+
+  /**
+   * Obsidian's active editor includes hover popovers and other embedded
+   * editors, which are never the active view. Falls back to the last focused
+   * note when nothing editable is active.
+   */
+  private playTarget(): MarkdownFileInfo | null {
+    const active = this.app.workspace.activeEditor;
+    return active?.editor ? active : this.focusedEditorView;
+  }
+
+  private getActivePdfView(): PdfFileView | null {
+    const view = this.app.workspace.getActiveViewOfType(View);
+    return isPdfFileView(view) ? view : null;
+  }
+
+  private async playPdfSelectionOrDocument(view: PdfFileView): Promise<void> {
+    const file = view.file;
+    if (!file) {
+      new Notice("No PDF file to play");
+      return;
+    }
+    const selection = this.getPdfSelection(view);
+    if (selection) {
+      this.playDetached(selection, file.path, 0, view.leaf);
+      return;
+    }
+
+    try {
+      new Notice("Loading PDF text");
+      const pdf = await this.readPdfText(file);
+      // Without a selection, start from the text at the top of the viewer
+      const container = (
+        view.contentEl || view.containerEl
+      )?.querySelector<HTMLElement>(".pdf-viewer-container");
+      const visible = container ? firstVisibleSpan(container) : null;
+      const start =
+        (visible && pdf.offsetAt(visible.pageNumber, visible.spanIndex)) ?? 0;
+      this.playDetached(pdf.text.slice(start), file.path, start, view.leaf);
+    } catch (ex) {
+      console.error("Failed to load PDF text", ex);
+      new Notice("Failed to load PDF text");
+    }
+  }
+
+  private getPdfSelection(view: PdfFileView): string {
+    const selection = (
+      typeof activeWindow !== "undefined" ? activeWindow : window
+    ).getSelection();
+    const text = selection?.toString().trim();
+    if (!selection || !text || selection.rangeCount === 0) {
+      return "";
+    }
+
+    const root = view.contentEl || view.containerEl;
+    if (!root) {
+      return "";
+    }
+
+    for (let index = 0; index < selection.rangeCount; index++) {
+      const range = selection.getRangeAt(index);
+      if (
+        nodeIsInside(root, range.commonAncestorContainer) ||
+        nodeIsInside(root, selection.anchorNode) ||
+        nodeIsInside(root, selection.focusNode)
+      ) {
+        return text;
+      }
+    }
+    return "";
+  }
+
+  private async readPdfText(file: TFile): Promise<PdfText> {
+    const pdfjs = (await loadPdfJs()) as PdfJs;
+    const data = new Uint8Array(await this.app.vault.readBinary(file));
+    const document = await pdfjs.getDocument({ data }).promise;
+    try {
+      const pages: unknown[][] = [];
+      for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+        const page = await document.getPage(pageNumber);
+        pages.push((await page.getTextContent()).items);
+      }
+      return buildPdfText(pages);
+    } finally {
+      await document.destroy?.();
+    }
+  }
+
+  onTextChanged(position: number, type: "add" | "remove", text: string) {
+    this.audio.activeText?.onTextChanged(position, type, text);
+  }
+
+  triggerSelection(
+    file: TFile | null,
+    editor: Editor,
+    { extendShort }: { extendShort?: boolean } = {},
+  ) {
+    this._setActiveEditor();
+    const player: AudioStore = this.audio;
+    const from = editor.getCursor("from");
+    let to = editor.getCursor("to");
+    let isTooShort = false;
+    if (extendShort) {
+      const text = editor.getRange(from, to);
+      isTooShort = !text.trim().match(/\s+/);
+    }
+    if ((from.ch === to.ch && from.line === to.line) || isTooShort) {
+      to = {
+        line: editor.lastLine(),
+        ch: editor.getLine(editor.lastLine()).length,
+      };
+    }
+    const start = editor.getRange({ line: 0, ch: 0 }, from).length;
+
+    const selection = editor.getRange(from, to);
+    if (selection) {
+      this.startTrack(player, file, selection, start);
+    } else {
+      new Notice("No text selected to speak");
+    }
+  }
+
+  /**
+   * Plays from Reading View: the selected text, or else from the first section
+   * on screen to the end of the note.
+   */
+  triggerReadingSelection(view: MarkdownView) {
+    this._setActiveEditor();
+    const source = view.data;
+    const selected = selectedSourceRange(view, source);
+    const start = selected?.start ?? firstVisibleOffset(view);
+    const end = selected?.end ?? source.length;
+    const text = source.slice(start, end);
+    if (text.trim()) {
+      this.startTrack(this.audio, view.file, text, start);
+    } else {
+      new Notice("No text to speak");
+    }
+  }
+
+  /** Resolves the text's embeds, then starts playing it from `start` in the file */
+  private startTrack(
+    player: AudioStore,
+    file: TFile | null,
+    text: string,
+    start: number,
+  ) {
+    const sourcePath = file?.path ?? "";
+    expandEmbeds(text, (link) => readEmbed(this.app, link, sourcePath))
+      .catch((ex) => {
+        console.error("Couldn't read embedded notes", ex);
+        return [];
+      })
+      .then((embeds) =>
+        player.startPlayer({
+          text,
+          filename:
+            [file?.path, file?.name].filter((x) => x).join("/") || "Untitled",
+          start,
+          end: start + text.length,
+          embeds,
+        }),
+      )
+      .catch((ex) => {
+        console.error("Couldn't start player!", ex);
+      });
+  }
+
+  openSettings(): void {
+    // big ugly hack. There's hopefully a better way to do this
+    type Commands = {
+      commands?: { commands?: Record<string, { callback?: () => void }> };
+    };
+    (this.app as unknown as Commands)?.commands?.commands?.[
+      "app:open-settings"
+    ]?.callback?.();
+  }
+}
+
+export function isObsidianBridgeSpecifics(
+  bridge: TTSEditorBridge,
+): bridge is TTSEditorBridge & ObsidianBridgeSpecifics {
+  return "activeObsidianEditor" in bridge;
+}
+
+function triggerBrowserDownload(bytes: ArrayBuffer, filename: string): void {
+  const blob = new Blob([bytes], { type: "audio/mpeg" });
+  const url = URL.createObjectURL(blob);
+  const anchor = activeDocument.body.createEl("a", {
+    attr: { href: url, download: filename },
+  });
+  anchor.click();
+  anchor.remove();
+  // Defer revocation to give the browser time to start the download.
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function openExportDestinationModal(
+  app: App,
+): Promise<"vault" | "download" | null> {
+  return new Promise((resolve) => {
+    const modal = new ExportDestinationModal(app, resolve);
+    modal.open();
+  });
+}
+
+class ExportDestinationModal extends Modal {
+  private resolved = false;
+  constructor(
+    app: App,
+    private onChoice: (choice: "vault" | "download" | null) => void,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText("Save audio file");
+    this.contentEl.createEl("p", {
+      text: "Where would you like to save the generated audio?",
+    });
+    new Setting(this.contentEl)
+      .addButton((btn) =>
+        btn.setButtonText("Vault folder").onClick(() => this.choose("vault")),
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText("Download")
+          .setCta()
+          .onClick(() => this.choose("download")),
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Cancel").onClick(() => this.choose(null)),
+      );
+  }
+
+  onClose(): void {
+    if (!this.resolved) {
+      this.onChoice(null);
+    }
+    this.contentEl.empty();
+  }
+
+  private choose(choice: "vault" | "download" | null): void {
+    this.resolved = true;
+    this.onChoice(choice);
+    this.close();
+  }
+}
+
+function isPdfFileView(view: unknown): view is PdfFileView {
+  return (
+    typeof view === "object" &&
+    view !== null &&
+    "file" in view &&
+    "getViewType" in view &&
+    typeof view.getViewType === "function" &&
+    view.getViewType() === "pdf"
+  );
+}
+
+function nodeIsInside(root: HTMLElement, node: Node | null): boolean {
+  return !!node && (node === root || root.contains(node));
+}

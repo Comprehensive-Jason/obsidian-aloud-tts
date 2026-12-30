@@ -1,8 +1,7 @@
-
 #!/bin/bash
-set -e
+set -euo pipefail
 
-if [ -z "$1" ] || [ "$1" '==' "--help" ] ; then
+if [ -z "${1:-}" ] || [ "${1:-}" = "--help" ]; then
   echo "Usage: $0 <command> [rc]
 commands
   major [rc] - increments the major version, optionally adding an auto incrementing rc suffix
@@ -15,10 +14,9 @@ commands
   exit 1
 fi
 
-node version-bump.mjs $1 $2
-git add packages/*/package.json manifest.json versions.json
-VERSION="$(cat packages/obsidian/package.json | jq .version -r)"
+node version-bump.mjs "$1" "${2:-}"
+git add package.json package-lock.json manifest.json versions.json
+VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
 git commit -m "update version to $VERSION"
-git tag -a $VERSION -m "Version $VERSION"
-git push
-git push origin $VERSION
+git tag -a "$VERSION" -m "Version $VERSION"
+git push --atomic origin HEAD "$VERSION"

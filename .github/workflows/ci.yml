@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - "*"
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Verify open-tts provenance and digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          URL=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).dependencies['open-tts']")
+          bash .github/scripts/verify-open-tts.sh download "$URL" "$RUNNER_TEMP/open-tts.tgz" --check-sha256 open-tts.sha256
+
+      - name: Install dependencies and verify open-tts integrity
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm --prefix docs ci --ignore-scripts
+          bash .github/scripts/verify-open-tts.sh installed "$RUNNER_TEMP/open-tts.tgz" node_modules/open-tts
+
+      - name: Audit, lint, test, and build
+        run: |
+          npm audit
+          npm --prefix docs audit
+          npm run lint
+          npm run format:check
+          npm run test
+          npm run build
+          npm run docs:build

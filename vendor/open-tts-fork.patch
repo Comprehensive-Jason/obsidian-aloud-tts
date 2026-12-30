@@ -1,0 +1,4754 @@
+diff --git a/src/browser/IndexedDBAudioStorage.ts b/src/browser/IndexedDBAudioStorage.ts
+index 5d771cd..e18c462 100644
+--- a/src/browser/IndexedDBAudioStorage.ts
++++ b/src/browser/IndexedDBAudioStorage.ts
+@@ -1,6 +1,11 @@
+ import { openDB, DBSchema, IDBPDatabase } from "idb";
+ import { AudioCache, hashAudioInputs } from "../player/AudioCache";
+-import { AudioData, MediaFormat, TTSModelOptions } from "../models/tts-model";
++import {
++  AudioData,
++  MediaFormat,
++  TTSModelOptions,
++  WordTiming,
++} from "../models/tts-model";
+ 
+ interface AudioCacheDB extends DBSchema {
+   audio: {
+@@ -8,6 +13,7 @@ interface AudioCacheDB extends DBSchema {
+       hash: string;
+       blob: Blob;
+       format: MediaFormat;
++      wordTimings?: WordTiming[];
+     };
+     key: string;
+   };
+@@ -92,7 +98,13 @@ export class IndexedDBAudioStorage implements AudioCache {
+         } as const);
+       await this.db.put("audioMetadata", { ...metadata, lastread: now });
+     }
+-    return got && buff ? { data: buff, format: got.format ?? "mp3" } : null;
++    return got && buff
++      ? {
++          data: buff,
++          format: got.format ?? "mp3",
++          wordTimings: got.wordTimings,
++        }
++      : null;
+   }
+   async saveAudio(
+     text: string,
+@@ -105,6 +117,7 @@ export class IndexedDBAudioStorage implements AudioCache {
+       hash,
+       blob: new Blob([audio.data]),
+       format: audio.format,
++      wordTimings: audio.wordTimings,
+     });
+     await this.db.put("audioMetadata", {
+       hash,
+diff --git a/src/browser/WebAudioSink.ts b/src/browser/WebAudioSink.ts
+index 33baca3..034404c 100644
+--- a/src/browser/WebAudioSink.ts
++++ b/src/browser/WebAudioSink.ts
+@@ -1,5 +1,10 @@
+ import * as mobx from "mobx";
+-import { AudioSink, DecodedAudioData, TrackStatus } from "../player/AudioSink";
++import {
++  AppendedMediaRange,
++  AudioSink,
++  DecodedAudioData,
++  TrackStatus,
++} from "../player/AudioSink";
+ import { CancellablePromise } from "../player/CancellablePromise";
+ 
+ type WindowWithManagedMediaSource = Window & {
+@@ -199,7 +204,7 @@ export class WebAudioSink implements AudioSink {
+     this._updateTrackStatus();
+   }
+ 
+-  async appendMedia(data: ArrayBuffer): Promise<void> {
++  async appendMedia(data: ArrayBuffer): Promise<AppendedMediaRange | void> {
+     const sb = await this.ensureReady();
+     await onceBuffUpdateEnd(sb);
+     const buffered = sb.buffered;
+@@ -207,11 +212,15 @@ export class WebAudioSink implements AudioSink {
+       sb.timestampOffset = buffered.end(buffered.length - 1);
+       await onceBuffUpdateEnd(sb);
+     }
++    const start = sb.timestampOffset;
+     sb.appendBuffer(data);
+     await onceBuffUpdateEnd(sb);
++    const after = sb.buffered;
++    const end = after.length > 0 ? after.end(after.length - 1) : undefined;
+     await this._evictOldBufferData();
+     this.loopCheckCompletion();
+     this._updateTrackStatus();
++    return end !== undefined && end > start ? { start, end } : undefined;
+   }
+ 
+   private static readonly MAX_BUFFER_BEHIND_SECS = 60;
+diff --git a/src/index.ts b/src/index.ts
+index 0effac9..8251656 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -5,6 +5,7 @@ export * from "./models/fish";
+ export * from "./models/gemini";
+ export * from "./models/hume";
+ export * from "./models/inworld";
++export * from "./models/kokoro";
+ export * from "./models/minimax";
+ export * from "./models/openai";
+ export * from "./models/openai-like";
+@@ -27,4 +28,10 @@ export * from "./player/onMultiTextChanged";
+ export * from "./util/Minhash";
+ export * from "./util/audioProcessing";
+ export { default as cleanMarkup } from "./util/cleanMarkdown";
++export type { CleanMarkupOptions, CommentHandling } from "./util/cleanMarkdown";
++export { expandEmbeds } from "./util/expandEmbeds";
++export type { EmbedLookup, ResolvedEmbed } from "./util/expandEmbeds";
+ export * from "./util/misc";
++export * from "./util/wordTiming";
++export { formatMissingSecretMessage } from "./player/secretSettings";
++export type { MissingSecret, SecretStore } from "./player/secretSettings";
+diff --git a/src/models/azure.ts b/src/models/azure.ts
+index 0633502..1a40897 100644
+--- a/src/models/azure.ts
++++ b/src/models/azure.ts
+@@ -10,6 +10,7 @@ import {
+ } from "./tts-model";
+ 
+ export const azureTextToSpeech: TTSModel = {
++  secretFields: ["azure_apiKey"],
+   call: azureCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.azure_apiKey.trim()) {
+diff --git a/src/models/elevenlabs.test.ts b/src/models/elevenlabs.test.ts
+index 2bc5f5f..0fc4db6 100644
+--- a/src/models/elevenlabs.test.ts
++++ b/src/models/elevenlabs.test.ts
+@@ -13,6 +13,16 @@ import { DEFAULT_SETTINGS } from "../player/TTSPluginSettings";
+ // Mock the global fetch
+ global.fetch = vi.fn();
+ 
++function timestampResponse(audio: ArrayBuffer): {
++  audio_base64: string;
++  alignment: null;
++} {
++  return {
++    audio_base64: btoa(String.fromCharCode(...new Uint8Array(audio))),
++    alignment: null,
++  };
++}
++
+ describe("ElevenLabs Model", () => {
+   beforeEach(() => {
+     vi.clearAllMocks();
+@@ -119,11 +129,11 @@ describe("ElevenLabs Model", () => {
+     };
+ 
+     it("should make correct API call for basic TTS request", async () => {
+-      const mockAudioBytes = new ArrayBuffer(1024);
++      const mockAudioBytes = new Uint8Array([1, 2, 3, 250]).buffer;
+       const mockResponse = {
+         ok: true,
+         status: 200,
+-        arrayBuffer: vi.fn().mockResolvedValue(mockAudioBytes),
++        json: vi.fn().mockResolvedValue(timestampResponse(mockAudioBytes)),
+       };
+ 
+       vi.mocked(fetch).mockResolvedValue(mockResponse as any);
+@@ -136,7 +146,7 @@ describe("ElevenLabs Model", () => {
+       );
+ 
+       expect(fetch).toHaveBeenCalledWith(
+-        `${ELEVENLABS_API_URL}/v1/text-to-speech/test-voice-id?output_format=mp3_44100_128`,
++        `${ELEVENLABS_API_URL}/v1/text-to-speech/test-voice-id/with-timestamps?output_format=mp3_44100_128`,
+         {
+           method: "POST",
+           headers: {
+@@ -154,16 +164,44 @@ describe("ElevenLabs Model", () => {
+         },
+       );
+ 
+-      expect(result.data).toBe(mockAudioBytes);
++      expect(new Uint8Array(result.data)).toEqual(
++        new Uint8Array(mockAudioBytes),
++      );
+       expect(result.format).toBe("mp3");
+     });
+ 
++    it("should convert character alignment into word timings", async () => {
++      vi.mocked(fetch).mockResolvedValue({
++        ok: true,
++        status: 200,
++        json: vi.fn().mockResolvedValue({
++          ...timestampResponse(new ArrayBuffer(4)),
++          alignment: {
++            characters: "Hi, you".split(""),
++            character_start_times_seconds: [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
++            character_end_times_seconds: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
++          },
++        }),
++      } as any);
++
++      const result = await elevenLabsCallTextToSpeech(
++        "Hi, you",
++        { ...mockOptions, model: "eleven_v4" },
++        DEFAULT_SETTINGS,
++      );
++
++      expect(result.wordTimings).toEqual([
++        { word: "Hi", start: 0, end: 0.2 },
++        { word: "you", start: 0.4, end: 0.7 },
++      ]);
++    });
++
+     it("should include voice settings when provided", async () => {
+       const mockAudioBytes = new ArrayBuffer(512);
+       const mockResponse = {
+         ok: true,
+         status: 200,
+-        arrayBuffer: vi.fn().mockResolvedValue(mockAudioBytes),
++        json: vi.fn().mockResolvedValue(timestampResponse(mockAudioBytes)),
+       };
+ 
+       vi.mocked(fetch).mockResolvedValue(mockResponse as any);
+@@ -201,7 +239,7 @@ describe("ElevenLabs Model", () => {
+       const mockResponse = {
+         ok: true,
+         status: 200,
+-        arrayBuffer: vi.fn().mockResolvedValue(mockAudioBytes),
++        json: vi.fn().mockResolvedValue(timestampResponse(mockAudioBytes)),
+       };
+ 
+       vi.mocked(fetch).mockResolvedValue(mockResponse as any);
+diff --git a/src/models/elevenlabs.ts b/src/models/elevenlabs.ts
+index a7080d8..2158d55 100644
+--- a/src/models/elevenlabs.ts
++++ b/src/models/elevenlabs.ts
+@@ -1,5 +1,10 @@
+ import type { TTSPluginSettings } from "../player/TTSPluginSettings";
+ import type { AudioData } from "./tts-model";
++import { base64ToArrayBuffer } from "../util/misc";
++import {
++  CharacterAlignment,
++  wordTimingsFromAlignment,
++} from "../util/wordTiming";
+ import {
+   AudioTextContext,
+   ErrorMessage,
+@@ -12,6 +17,7 @@ import {
+ export const ELEVENLABS_API_URL = "https://api.elevenlabs.io";
+ 
+ export const elevenLabsTextToSpeech: TTSModel = {
++  secretFields: ["elevenlabs_apiKey"],
+   call: elevenLabsCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.elevenlabs_apiKey) {
+@@ -37,7 +43,8 @@ export async function validateApiKeyElevenLabs(
+   } catch (error) {
+     if (error instanceof TTSErrorInfo) {
+       if (error.httpErrorCode === 401) {
+-        return "Invalid API key";
++        const message = error.ttsJsonMessage();
++        return message?.includes("permission") ? message : "Invalid API key";
+       } else if (error.httpErrorCode !== undefined) {
+         return `HTTP error code ${error.httpErrorCode}: ${error.ttsJsonMessage() || error.message}`;
+       } else {
+@@ -102,7 +109,7 @@ export async function elevenLabsCallTextToSpeech(
+   }
+ 
+   const response = await fetch(
+-    `${ELEVENLABS_API_URL}/v1/text-to-speech/${options.voice}?output_format=mp3_44100_128`,
++    `${ELEVENLABS_API_URL}/v1/text-to-speech/${options.voice}/with-timestamps?output_format=mp3_44100_128`,
+     {
+       method: "POST",
+       headers: {
+@@ -115,8 +122,17 @@ export async function elevenLabsCallTextToSpeech(
+   );
+ 
+   await validate200ElevenLabs(response);
+-  const buf = await response.arrayBuffer();
+-  return { data: buf, format: "mp3" };
++  const body: {
++    audio_base64: string;
++    alignment?: CharacterAlignment | null;
++  } = await response.json();
++  return {
++    data: base64ToArrayBuffer(body.audio_base64),
++    format: "mp3",
++    wordTimings: body.alignment
++      ? wordTimingsFromAlignment(body.alignment)
++      : undefined,
++  };
+ }
+ 
+ export type ElevenLabsVoice = {
+@@ -171,12 +187,15 @@ export async function listElevenLabsModels(
+   const data = (await response.json()) as Array<{
+     model_id: string;
+     name: string;
++    can_do_text_to_speech?: boolean;
+   }>;
+ 
+-  return data.map((model) => ({
+-    id: model.model_id,
+-    name: model.name,
+-  }));
++  return data
++    .filter((model) => model.can_do_text_to_speech !== false)
++    .map((model) => ({
++      id: model.model_id,
++      name: model.name,
++    }));
+ }
+ 
+ async function validate200ElevenLabs(response: Response) {
+diff --git a/src/models/fish.ts b/src/models/fish.ts
+index 369eeaa..aae2063 100644
+--- a/src/models/fish.ts
++++ b/src/models/fish.ts
+@@ -23,6 +23,7 @@ export interface FishVoice {
+ }
+ 
+ export const fishTextToSpeech: TTSModel = {
++  secretFields: ["fish_apiKey"],
+   call: fishCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.fish_apiKey) {
+diff --git a/src/models/gemini.ts b/src/models/gemini.ts
+index b974462..3ac4ece 100644
+--- a/src/models/gemini.ts
++++ b/src/models/gemini.ts
+@@ -65,6 +65,7 @@ function geminiUnavailableError(
+ }
+ 
+ export const geminiTextToSpeech: TTSModel = {
++  secretFields: ["gemini_apiKey"],
+   call: geminiCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.gemini_apiKey) {
+diff --git a/src/models/hume.ts b/src/models/hume.ts
+index 3407e9a..620621b 100644
+--- a/src/models/hume.ts
++++ b/src/models/hume.ts
+@@ -14,6 +14,7 @@ import type { TTSPluginSettings } from "../player/TTSPluginSettings";
+ export const HUME_API_URL = "https://api.hume.ai";
+ 
+ export const humeTextToSpeech: TTSModel = {
++  secretFields: ["hume_apiKey"],
+   call: humeCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.hume_apiKey) {
+diff --git a/src/models/inworld.ts b/src/models/inworld.ts
+index a83ff67..8a453c4 100644
+--- a/src/models/inworld.ts
++++ b/src/models/inworld.ts
+@@ -14,6 +14,7 @@ import type { AudioData } from "./tts-model";
+ const INWORLD_API_URL = "https://api.inworld.ai";
+ 
+ export const inworldTextToSpeech: TTSModel = {
++  secretFields: ["inworld_apiKey"],
+   call: inworldCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.inworld_apiKey) {
+diff --git a/src/models/kokoro.test.ts b/src/models/kokoro.test.ts
+new file mode 100644
+index 0000000..4309322
+--- /dev/null
++++ b/src/models/kokoro.test.ts
+@@ -0,0 +1,86 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { DEFAULT_SETTINGS } from "../player/TTSPluginSettings";
++import {
++  kokoroCallTextToSpeech,
++  kokoroTextToSpeech,
++  kokoroWordTimings,
++} from "./kokoro";
++
++global.fetch = vi.fn();
++
++describe("Kokoro", () => {
++  beforeEach(() => {
++    vi.resetAllMocks();
++  });
++
++  it("converts settings to options, trimming trailing slashes", () => {
++    const options = kokoroTextToSpeech.convertToOptions({
++      ...DEFAULT_SETTINGS,
++      kokoro_apiBase: "http://studio.local:8880/",
++      kokoro_voice: "af_bella",
++    });
++    expect(options).toEqual({
++      apiUri: "http://studio.local:8880",
++      voice: "af_bella",
++      model: "kokoro",
++    });
++  });
++
++  it("requests captioned speech and returns mp3 with word timings", async () => {
++    vi.mocked(fetch).mockResolvedValue({
++      status: 200,
++      json: vi.fn().mockResolvedValue({
++        audio: btoa(String.fromCharCode(1, 2, 3)),
++        timestamps: [
++          { word: "Hello", start_time: 0.1, end_time: 0.4 },
++          { word: ",", start_time: 0.4, end_time: 0.5 },
++          { word: "world", start_time: 0.5, end_time: 0.9 },
++        ],
++      }),
++    } as any);
++
++    const result = await kokoroCallTextToSpeech(
++      "Hello, world",
++      { apiUri: "http://host:8880", voice: "af_heart", model: "kokoro" },
++      DEFAULT_SETTINGS,
++    );
++
++    expect(fetch).toHaveBeenCalledWith(
++      "http://host:8880/dev/captioned_speech",
++      expect.objectContaining({
++        method: "POST",
++        body: JSON.stringify({
++          model: "kokoro",
++          input: "Hello, world",
++          voice: "af_heart",
++          response_format: "mp3",
++          stream: false,
++        }),
++      }),
++    );
++    expect(result.format).toBe("mp3");
++    expect(new Uint8Array(result.data)).toEqual(new Uint8Array([1, 2, 3]));
++    expect(result.wordTimings).toEqual([
++      { word: "Hello", start: 0.1, end: 0.4 },
++      { word: "world", start: 0.5, end: 0.9 },
++    ]);
++  });
++
++  it("reports an unreachable server", async () => {
++    vi.mocked(fetch).mockRejectedValue(new TypeError("Failed to fetch"));
++    const error = await kokoroTextToSpeech.validateConnection({
++      ...DEFAULT_SETTINGS,
++      kokoro_apiBase: "http://nowhere:8880",
++    });
++    expect(error).toContain("http://nowhere:8880");
++  });
++
++  it("drops punctuation-only timestamps", () => {
++    expect(
++      kokoroWordTimings([
++        { word: ".", start_time: 1, end_time: 1.1 },
++        { word: "don't", start_time: 1.1, end_time: 1.4 },
++      ]),
++    ).toEqual([{ word: "don't", start: 1.1, end: 1.4 }]);
++  });
++});
+diff --git a/src/models/kokoro.ts b/src/models/kokoro.ts
+new file mode 100644
+index 0000000..f92e60e
+--- /dev/null
++++ b/src/models/kokoro.ts
+@@ -0,0 +1,112 @@
++import type { TTSPluginSettings } from "../player/TTSPluginSettings";
++import { base64ToArrayBuffer } from "../util/misc";
++import { tokenizeWords } from "../util/wordTiming";
++import {
++  AudioData,
++  TTSErrorInfo,
++  WordTiming,
++  validate200,
++  type TTSModel,
++  type TTSModelOptions,
++} from "./tts-model";
++
++export const DEFAULT_KOKORO_API_URL = "http://localhost:8880";
++
++/** Kokoro-FastAPI server (https://github.com/remsky/Kokoro-FastAPI) */
++export const kokoroTextToSpeech: TTSModel = {
++  call: kokoroCallTextToSpeech,
++  validateConnection: async (settings) => {
++    try {
++      await listKokoroVoices(settings.kokoro_apiBase);
++      return undefined;
++    } catch (error) {
++      const detail =
++        error instanceof TTSErrorInfo
++          ? error.ttsJsonMessage() || error.message
++          : String(error);
++      return `Cannot connect to Kokoro at ${kokoroBaseUrl(settings.kokoro_apiBase)}: ${detail}`;
++    }
++  },
++  convertToOptions: (settings): TTSModelOptions => {
++    return {
++      apiUri: kokoroBaseUrl(settings.kokoro_apiBase),
++      voice: settings.kokoro_voice,
++      model: "kokoro",
++    };
++  },
++};
++
++export function kokoroBaseUrl(apiBase: string | undefined): string {
++  return (apiBase || DEFAULT_KOKORO_API_URL).replace(/\/+$/, "");
++}
++
++interface KokoroTimestamp {
++  word: string;
++  start_time: number;
++  end_time: number;
++}
++
++export async function kokoroCallTextToSpeech(
++  text: string,
++  options: TTSModelOptions,
++  _settings: TTSPluginSettings,
++  _context?: unknown,
++  signal?: AbortSignal,
++): Promise<AudioData> {
++  const response = await fetch(`${options.apiUri}/dev/captioned_speech`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({
++      model: options.model,
++      input: text,
++      voice: options.voice,
++      response_format: "mp3",
++      stream: false,
++    }),
++    signal,
++  });
++  await validate200(response, kokoroErrorMessage);
++  const body: { audio: string; timestamps?: KokoroTimestamp[] } =
++    await response.json();
++  return {
++    data: base64ToArrayBuffer(body.audio),
++    format: "mp3",
++    wordTimings: body.timestamps
++      ? kokoroWordTimings(body.timestamps)
++      : undefined,
++  };
++}
++
++/** Kokoro reports punctuation as separate "words"; keep only real words */
++export function kokoroWordTimings(timestamps: KokoroTimestamp[]): WordTiming[] {
++  return timestamps.flatMap((t) =>
++    tokenizeWords(t.word).map((token) => ({
++      word: token.word,
++      start: t.start_time,
++      end: t.end_time,
++    })),
++  );
++}
++
++export async function listKokoroVoices(
++  apiBase: string | undefined,
++): Promise<string[]> {
++  const response = await fetch(`${kokoroBaseUrl(apiBase)}/v1/audio/voices`);
++  await validate200(response, kokoroErrorMessage);
++  const body: { voices: string[] } = await response.json();
++  return body.voices;
++}
++
++function kokoroErrorMessage(body: unknown) {
++  const detail = (body as { detail?: unknown })?.detail;
++  if (!detail) {
++    return undefined;
++  }
++  const message =
++    typeof detail === "string"
++      ? detail
++      : ((detail as { message?: string }).message ?? JSON.stringify(detail));
++  return {
++    error: { message, type: "kokoro_error", code: "", param: null },
++  };
++}
+diff --git a/src/models/minimax.ts b/src/models/minimax.ts
+index ff8f055..c5653c5 100644
+--- a/src/models/minimax.ts
++++ b/src/models/minimax.ts
+@@ -98,6 +98,7 @@ export function parseMinimaxResponse(
+ }
+ 
+ export const minimaxTextToSpeech: TTSModel = {
++  secretFields: ["minimax_apiKey"],
+   call: minimaxCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.minimax_apiKey) {
+diff --git a/src/models/openai-like.ts b/src/models/openai-like.ts
+index 86383e8..d1b4f23 100644
+--- a/src/models/openai-like.ts
++++ b/src/models/openai-like.ts
+@@ -2,6 +2,7 @@ import { openAICompatCallTextToSpeech } from "./openai";
+ import type { TTSModel, TTSModelOptions } from "./tts-model";
+ 
+ export const openAILikeTextToSpeech: TTSModel = {
++  secretFields: ["openaicompat_apiKey"],
+   call: openAICompatCallTextToSpeech,
+   validateConnection: async () => undefined,
+   convertToOptions: (settings): TTSModelOptions => {
+diff --git a/src/models/openai.ts b/src/models/openai.ts
+index 304c080..cacc3ed 100644
+--- a/src/models/openai.ts
++++ b/src/models/openai.ts
+@@ -29,6 +29,7 @@ export {
+ export const OPENAI_API_URL = "https://api.openai.com";
+ // OpenAI / Compatible API implementation
+ export const openAITextToSpeech: TTSModel = {
++  secretFields: ["openai_apiKey"],
+   call: openAICallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.openai_apiKey) {
+diff --git a/src/models/polly.ts b/src/models/polly.ts
+index 70eebba..86213ec 100644
+--- a/src/models/polly.ts
++++ b/src/models/polly.ts
+@@ -53,6 +53,7 @@ export type PollyVoice = {
+ };
+ 
+ export const pollyTextToSpeech: TTSModel = {
++  secretFields: ["polly_accessKeyId", "polly_secretAccessKey"],
+   call: pollyCallTextToSpeech,
+   validateConnection: async (settings) => {
+     if (!settings.polly_accessKeyId || !settings.polly_secretAccessKey) {
+diff --git a/src/models/registry.ts b/src/models/registry.ts
+index c51fccc..dae6f91 100644
+--- a/src/models/registry.ts
++++ b/src/models/registry.ts
+@@ -10,6 +10,7 @@ import { minimaxTextToSpeech } from "./minimax";
+ import { inworldTextToSpeech } from "./inworld";
+ import { pollyTextToSpeech } from "./polly";
+ import { fishTextToSpeech } from "./fish";
++import { kokoroTextToSpeech } from "./kokoro";
+ 
+ export const REGISTRY: Record<ModelProvider, TTSModel> = {
+   openai: openAITextToSpeech,
+@@ -22,6 +23,7 @@ export const REGISTRY: Record<ModelProvider, TTSModel> = {
+   fish: fishTextToSpeech,
+   inworld: inworldTextToSpeech,
+   polly: pollyTextToSpeech,
++  kokoro: kokoroTextToSpeech,
+ };
+ 
+ export function hasNamedVoice(provider: ModelProvider): boolean {
+diff --git a/src/models/tts-model.ts b/src/models/tts-model.ts
+index f875c35..194e776 100644
+--- a/src/models/tts-model.ts
++++ b/src/models/tts-model.ts
+@@ -1,6 +1,7 @@
+ import { MARKETING_NAME_LONG } from "../marketing";
+ import type {
+   ModelProvider,
++  ProviderModelConfigs,
+   TTSPluginSettings,
+ } from "../player/TTSPluginSettings";
+ 
+@@ -14,6 +15,17 @@ export interface AudioData {
+   format: MediaFormat;
+   /** PCM metadata - required when format is "pcm" */
+   pcmMetadata?: PcmMetadata;
++  /** Per-word timings for the text that was sent, when the provider returns alignment data */
++  wordTimings?: WordTiming[];
++}
++
++export interface WordTiming {
++  /** The word, as tokenized from the text sent to the provider */
++  word: string;
++  /** Start time in seconds, relative to the start of the audio */
++  start: number;
++  /** End time in seconds, relative to the start of the audio */
++  end: number;
+ }
+ 
+ export interface PcmMetadata {
+@@ -35,8 +47,19 @@ export interface SettingsMigration {
+   notice?: string;
+ }
+ 
++export type SecretField = {
++  [K in keyof ProviderModelConfigs]-?: string extends ProviderModelConfigs[K]
++    ? ProviderModelConfigs[K] extends string
++      ? K
++      : never
++    : never;
++}[keyof ProviderModelConfigs];
++
+ // Interface for batch text-to-speech requests
+ export interface TTSModel {
++  /** Settings fields holding credentials for this provider (stored in a secret store when available) */
++  readonly secretFields?: readonly SecretField[];
++
+   /**
+    * Calls text to speech, returning audio data with its media format.
+    * For now, providers should return format "mp3" to match the current player assumptions.
+diff --git a/src/player/ActiveAudioText.ts b/src/player/ActiveAudioText.ts
+index 31a2115..19cc1ce 100644
+--- a/src/player/ActiveAudioText.ts
++++ b/src/player/ActiveAudioText.ts
+@@ -6,6 +6,7 @@ import { ChunkPlayer } from "./ChunkPlayer";
+ import { onMultiTextChanged } from "./onMultiTextChanged";
+ import { TTSErrorInfo } from "../models/tts-model";
+ import { AudioText, AudioTextChunk, AudioTextOptions } from "./AudioTextChunk";
++import { CleanMarkupOptions } from "../util/cleanMarkdown";
+ 
+ export interface TextEdit {
+   position: number;
+@@ -154,33 +155,106 @@ export class ActiveAudioTextImpl implements ActiveAudioText {
+   }
+ }
+ 
++/**
++ * Splits text into chunks, keeping each obsidian %% comment %% whole so that
++ * cleanMarkup sees both of its delimiters.
++ */
++function splitIntoChunks(
++  text: string,
++  chunkType: "sentence" | "paragraph",
++  minChunkLength: number,
++): string[] {
++  const splitText = (part: string): string[] =>
++    chunkType === "sentence"
++      ? splitSentences(part, { minLength: minChunkLength })
++      : splitParagraphs(part, { maxChunkSize: 1000 });
++  const splits: string[] = [];
++  let lastIndex = 0;
++  for (const comment of text.matchAll(/%%[\s\S]*?(?:%%|$)/g)) {
++    const index = comment.index!;
++    if (index > lastIndex) {
++      splits.push(...splitText(text.slice(lastIndex, index)));
++    }
++    splits.push(comment[0]);
++    lastIndex = index + comment[0].length;
++  }
++  if (lastIndex < text.length) {
++    splits.push(...splitText(text.slice(lastIndex)));
++  }
++  return splits;
++}
++
++interface TrackSegment {
++  rawText: string;
++  /** offset in `opts.text` */
++  start: number;
++  /** offset in `opts.text` */
++  end: number;
++  embedded: boolean;
++}
++
++/**
++ * Splits text into chunk-sized segments. Text from an ![[embed]] is split the
++ * same way, but every segment of it is anchored to the embed's range, since the
++ * embedded text isn't in the document itself.
++ */
++function splitIntoSegments(
++  opts: AudioTextOptions,
++  chunkType: "sentence" | "paragraph",
++): TrackSegment[] {
++  const split = (text: string): string[] =>
++    splitIntoChunks(text, chunkType, opts.minChunkLength ?? 20);
++  const segments: TrackSegment[] = [];
++  const addText = (from: number, to: number) => {
++    let start = from;
++    for (const rawText of split(opts.text.slice(from, to))) {
++      segments.push({
++        rawText,
++        start,
++        end: start + rawText.length,
++        embedded: false,
++      });
++      start += rawText.length;
++    }
++  };
++  let lastIndex = 0;
++  const embeds = [...(opts.embeds ?? [])].sort((a, b) => a.from - b.from);
++  for (const embed of embeds) {
++    addText(lastIndex, embed.from);
++    for (const rawText of split(embed.text)) {
++      segments.push({
++        rawText,
++        start: embed.from,
++        end: embed.to,
++        embedded: true,
++      });
++    }
++    lastIndex = embed.to;
++  }
++  addText(lastIndex, opts.text.length);
++  return segments;
++}
++
+ export function buildTrack(
+   opts: AudioTextOptions,
+   chunkType: "sentence" | "paragraph" = "sentence",
++  cleanOptions: CleanMarkupOptions = {},
+ ): AudioText {
+-  const splits =
+-    chunkType === "sentence"
+-      ? splitSentences(opts.text, {
+-          minLength: opts.minChunkLength ?? 20,
+-        })
+-      : splitParagraphs(opts.text, { maxChunkSize: 1000 });
++  const segments = splitIntoSegments(opts, chunkType);
++  const splits = segments.map((segment) => segment.rawText);
+ 
+-  let start = opts.start;
+   const chunks = [];
+-  for (const s of splits) {
+-    const end = start + s.length;
++  for (const segment of segments) {
+     const chunk: AudioTextChunk = new AudioTextChunk({
+-      rawText: s,
+-      start,
+-      end,
++      rawText: segment.rawText,
++      start: opts.start + segment.start,
++      end: opts.start + segment.end,
++      embedded: segment.embedded,
++      cleanOptions,
+     });
+     // Only include chunks that have actual text content after cleaning
+     if (chunk.text.trim().length > 0) {
+-      start = end;
+       chunks.push(chunk);
+-    } else {
+-      // Skip empty chunks but maintain the character position
+-      start = end;
+     }
+   }
+   return observable({
+diff --git a/src/player/AudioSink.ts b/src/player/AudioSink.ts
+index fd1bc00..28658e1 100644
+--- a/src/player/AudioSink.ts
++++ b/src/player/AudioSink.ts
+@@ -10,6 +10,12 @@ export interface DecodedAudioData {
+   getChannelData(channel: number): Float32Array;
+ }
+ 
++/** Where appended media landed on the playback timeline, in seconds */
++export interface AppendedMediaRange {
++  start: number;
++  end: number;
++}
++
+ export interface AudioSink {
+   /**
+    * Indicates whether audio should currently be playing. This can be true
+@@ -30,7 +36,8 @@ export interface AudioSink {
+   decodeAudioData(audio: ArrayBuffer): Promise<DecodedAudioData>;
+   waitForSeeking(): CancellablePromise<void>;
+   switchMedia(data: ArrayBuffer): Promise<void>;
+-  appendMedia(data: ArrayBuffer): Promise<void>;
++  /** Appends media after existing media. Returns the actual timeline range when known. */
++  appendMedia(data: ArrayBuffer): Promise<AppendedMediaRange | void>;
+   mediaComplete(): Promise<void>;
+   destroy(): void;
+ }
+diff --git a/src/player/AudioStore.test.ts b/src/player/AudioStore.test.ts
+index 7742e99..669a102 100644
+--- a/src/player/AudioStore.test.ts
++++ b/src/player/AudioStore.test.ts
+@@ -38,6 +38,23 @@ describe("AudioStore", () => {
+     expect(store.activeText?.isPlaying).toEqual(true);
+   });
+ 
++  test("should skip comments when the comment setting says skip", async () => {
++    store.destroy();
++    store = createStore({
++      ttsSettings: { ...DEFAULT_SETTINGS, commentHandling: "skip" },
++    });
++    const text = "Spoken sentence here. %% Hidden sentence here. %%";
++    const txt = await store.startPlayer({
++      text,
++      filename: "note.md",
++      start: 0,
++      end: text.length,
++    });
++    expect(txt.audio.chunks.map((chunk) => chunk.text.trim())).toEqual([
++      "Spoken sentence here.",
++    ]);
++  });
++
+   test("should activate", async () => {
+     const text = "later tater";
+     await store.startPlayer({
+@@ -60,6 +77,7 @@ describe("AudioStore", () => {
+         minChunkLength = 1,
+         start = 0,
+         end = start + text.length,
++        embeds,
+       }: Partial<AudioTextOptions> = {},
+       deps: MaybeStoreDependencies = {},
+     ): Promise<ActiveAudioText> {
+@@ -71,6 +89,7 @@ describe("AudioStore", () => {
+         start,
+         end,
+         minChunkLength,
++        embeds,
+       });
+       return active;
+     }
+@@ -277,6 +296,27 @@ describe("AudioStore", () => {
+       expect(tts.call.mock.calls[3][0]).toMatch(/^New /);
+     });
+ 
++    test("should not splice edits inside an embed into the embedded text", async () => {
++      const text = "Intro sentence here. ![[Source]] Outro sentence here.";
++      const from = text.indexOf("![[");
++      const to = text.indexOf("]]") + 2;
++      const embeddedText = "The embedded sentence.";
++      const aat = await createActiveTrack({
++        text,
++        minChunkLength: 1,
++        embeds: [{ from, to, text: embeddedText }],
++      });
++      aat.onTextChanged(from + 4, "add", "X");
++      const tracks = mobx.toJS(aat.audio.chunks);
++      expect(tracks.map((track) => track.rawText.trim())).toEqual([
++        "Intro sentence here.",
++        embeddedText,
++        "Outro sentence here.",
++      ]);
++      expect([tracks[1].start, tracks[1].end]).toEqual([from, to + 1]);
++      expect(tracks[2].start).toEqual(to + 1);
++    });
++
+     test("should update the tracks' positions forward when the text is added before", async () => {
+       const a = "First there was one. ";
+       const b = "Then there was two.";
+diff --git a/src/player/AudioStore.ts b/src/player/AudioStore.ts
+index 9430a1c..d0a3cac 100644
+--- a/src/player/AudioStore.ts
++++ b/src/player/AudioStore.ts
+@@ -250,7 +250,9 @@ class AudioStoreImpl implements AudioStore {
+ 
+   async startPlayer(opts: AudioTextOptions): Promise<ActiveAudioText> {
+     await this.system.audioSink.clearMedia();
+-    const audio: AudioText = buildTrack(opts, this.system.settings.chunkType);
++    const audio: AudioText = buildTrack(opts, this.system.settings.chunkType, {
++      comments: this.system.settings.commentHandling,
++    });
+     this.activeText?.destroy();
+     mobx.runInAction(
+       () => (this.activeText = new ActiveAudioTextImpl(audio, this.system)),
+diff --git a/src/player/AudioTextChunk.ts b/src/player/AudioTextChunk.ts
+index 8e8ae2e..2cb371e 100644
+--- a/src/player/AudioTextChunk.ts
++++ b/src/player/AudioTextChunk.ts
+@@ -1,10 +1,11 @@
+-import cleanMarkup from "../util/cleanMarkdown";
++import cleanMarkup, { CleanMarkupOptions } from "../util/cleanMarkdown";
+ import { CancellablePromise } from "./CancellablePromise";
+ import { TTSErrorInfo } from "../models/tts-model";
+ import { AudioData } from "../models/tts-model";
+ import * as mobx from "mobx";
+ import { action, observable } from "mobx";
+ import { DecodedAudioData } from "./AudioSink";
++import { ResolvedEmbed } from "../util/expandEmbeds";
+ 
+ /** data to run TTS on */
+ export interface AudioTextOptions {
+@@ -16,6 +17,8 @@ export interface AudioTextOptions {
+   end: number;
+   // minimum chunk length before merging with the next (e.g. short sentences are added to the next sentence)
+   minChunkLength?: number;
++  // ![[embeds]] in `text` to read in place, with offsets relative to `text`
++  embeds?: ResolvedEmbed[];
+ }
+ 
+ /** Container for lazily loaded TTS that's text has been chunked for faster streaming of output and seeking of position by chunk */
+@@ -56,9 +59,26 @@ export class AudioTextChunk {
+   /** Monotonic timeline end (seconds) within the owning epoch */
+   timelineEndSeconds?: number;
+ 
+-  constructor(opts: { rawText: string; start: number; end: number }) {
++  /** How this chunk's raw text is cleaned into speakable text */
++  readonly cleanOptions: CleanMarkupOptions;
++
++  /**
++   * Whether the text comes from an ![[embed]] rather than the document. Embedded
++   * chunks span the embed's range, and edits move them but never change their text.
++   */
++  readonly embedded: boolean;
++
++  constructor(opts: {
++    rawText: string;
++    start: number;
++    end: number;
++    cleanOptions?: CleanMarkupOptions;
++    embedded?: boolean;
++  }) {
++    this.embedded = opts.embedded ?? false;
+     this.rawText = opts.rawText;
+-    this.text = cleanMarkup(this.rawText);
++    this.cleanOptions = opts.cleanOptions ?? {};
++    this.text = cleanMarkup(this.rawText, this.cleanOptions);
+     this.start = opts.start;
+     this.end = opts.end;
+     this.duration = undefined;
+@@ -110,7 +130,7 @@ export class AudioTextChunk {
+       return;
+     }
+     this.rawText = rawText;
+-    this.text = cleanMarkup(this.rawText);
++    this.text = cleanMarkup(this.rawText, this.cleanOptions);
+     this.reset();
+   }
+ 
+@@ -130,12 +150,18 @@ export class AudioTextChunk {
+     this.audio = audio;
+     this.loading = false;
+   }
++  /**
++   * @param timelineDuration the chunk's actual length on the playback timeline, when
++   * measured. Can differ slightly from the decoded duration (e.g. mp3 padding), and the
++   * difference adds up over many chunks.
++   */
+   setDecodedAudioData(
+     decodedAudio: DecodedAudioData,
+     timelineStartSeconds: number,
+     timelineEpoch: number,
++    timelineDuration: number = decodedAudio.duration,
+   ) {
+-    const duration = decodedAudio.duration;
++    const duration = timelineDuration;
+     this.decodedAudio = decodedAudio;
+     this.duration = duration;
+     this.timelineEpoch = timelineEpoch;
+diff --git a/src/player/ChunkPlayer.ts b/src/player/ChunkPlayer.ts
+index 0e1b2de..8ece6fe 100644
+--- a/src/player/ChunkPlayer.ts
++++ b/src/player/ChunkPlayer.ts
+@@ -1,6 +1,6 @@
+ import * as mobx from "mobx";
+ import { ActiveAudioText } from "./ActiveAudioText";
+-import { AudioSink } from "./AudioSink";
++import { AppendedMediaRange, AudioSink } from "./AudioSink";
+ import { AudioSystem } from "./AudioSystem";
+ import { AudioTextChunk } from "./AudioTextChunk";
+ import { ChunkLoader } from "./ChunkLoader";
+@@ -727,21 +727,25 @@ const loadCheckLoop = (
+         chunk.setLoaded(result);
+         // Clone the buffer before appending to prevent detachment during decodeAudioData
+         const bufferForAppend = result.data.slice(0);
++        let appended: AppendedMediaRange | void;
+         return system.audioSink
+           .appendMedia(bufferForAppend)
+-          .then(() => system.audioSink.decodeAudioData(result.data))
++          .then((range) => {
++            appended = range;
++            return system.audioSink.decodeAudioData(result.data);
++          })
+           .then((buff) => {
+             const chunk = activeText.audio.chunks[position];
+             if (chunk.audio) {
+-              const timeline = assignTimeline(
+-                activeText,
+-                position,
+-                buff.duration,
+-              );
++              const duration = appended
++                ? appended.end - appended.start
++                : buff.duration;
++              const timeline = assignTimeline(activeText, position, duration);
+               activeText.audio.chunks[position].setDecodedAudioData(
+                 buff,
+                 timeline.timelineStartSeconds,
+                 timeline.timelineEpoch,
++                duration,
+               );
+               pruneEvictedChunkState(activeText, system.audioSink, chunkLoader);
+               releaseDecodedAudioBehindPosition(activeText);
+diff --git a/src/player/TTSPluginSettings.test.ts b/src/player/TTSPluginSettings.test.ts
+index 619980c..73b34a4 100644
+--- a/src/player/TTSPluginSettings.test.ts
++++ b/src/player/TTSPluginSettings.test.ts
+@@ -19,6 +19,53 @@ describe("pluginSettingsStore", () => {
+     expect(store.settings.openai_ttsModel).toBe("gpt-realtime-2.1-mini");
+   });
+ 
++  it("keeps keys in the keychain, never saves plaintext, and refreshes live keychain changes", async () => {
++    const secrets: Record<string, string> = {};
++    const keychain = {
++      getSecret: (id: string) => secrets[id] ?? null,
++      setSecret: (id: string, value: string) => {
++        secrets[id] = value;
++      },
++      listSecrets: () => Object.keys(secrets),
++    };
++    const saved: unknown[] = [];
++    const store = await pluginSettingsStore(
++      async () => ({
++        ...DEFAULT_SETTINGS,
++        version: 2,
++        openaicompat_apiKey: "sk-or-123",
++        secretNames: null,
++      }),
++      async (data) => {
++        saved.push(JSON.parse(JSON.stringify(data)));
++      },
++      { secrets: keychain },
++    );
++
++    expect(store.usesSecretStore).toBe(true);
++    expect(store.settings.openaicompat_apiKey).toEqual("sk-or-123");
++    expect(secrets).toEqual({ "aloud-openaicompat-api-key": "sk-or-123" });
++    expect(saved.length).toBeGreaterThan(0);
++
++    await store.updateSettings({ playbackSpeed: 1.5 });
++    for (const data of saved) {
++      expect(JSON.stringify(data)).not.toContain("sk-or-123");
++    }
++
++    // Selecting a missing secret records it; adding it later in keychain refreshes without restart
++    await store.setSecretName("openai", "openai_apiKey", "synced-openai");
++    expect(store.getMissingSecrets("openai")).toEqual([
++      { field: "openai_apiKey", name: "synced-openai" },
++    ]);
++    expect(store.settings.openai_apiKey).toEqual("");
++
++    secrets["synced-openai"] = "sk-added-later";
++    expect(store.refreshSecrets()).toBe(true);
++    expect(store.getMissingSecrets("openai")).toEqual([]);
++    expect(store.settings.openai_apiKey).toEqual("sk-added-later");
++    expect(store.refreshSecrets()).toBe(false);
++  });
++
+   afterEach(() => {
+     vi.useRealTimers();
+   });
+diff --git a/src/player/TTSPluginSettings.ts b/src/player/TTSPluginSettings.ts
+index 91e3eaf..fd40cb3 100644
+--- a/src/player/TTSPluginSettings.ts
++++ b/src/player/TTSPluginSettings.ts
+@@ -1,33 +1,75 @@
++import * as mobx from "mobx";
+ import { action, observable } from "mobx";
+-import { SettingsMigration, TTSModelOptions } from "../models/tts-model";
++import {
++  SecretField,
++  SettingsMigration,
++  TTSModelOptions,
++} from "../models/tts-model";
+ import { debounce } from "../util/misc";
+ import { hashStrings } from "../util/Minhash";
+ import { OPENAI_API_URL } from "../models/openai";
+ import { REGISTRY } from "../models/registry";
++import {
++  MissingSecret,
++  SecretStore,
++  formatMissingSecretMessage,
++  migrateToSecrets,
++  missingSecretsFor,
++  normalizeSecretNames,
++  providerSecretFields,
++  resolveSecrets,
++  safeGetSecret,
++  withoutSecretValues,
++} from "./secretSettings";
++import { CommentHandling } from "../util/cleanMarkdown";
++import {
++  reconcileProfileKeys,
++  withUsedNamesTaken,
++} from "./openAICompatProfiles";
+ export { MARKETING_NAME, MARKETING_NAME_LONG } from "../marketing";
+ 
++export type ProviderModelConfigs = GeminiModelConfig &
++  HumeModelConfig &
++  OpenAIModelConfig &
++  OpenAICompatModelConfig &
++  ElevenLabsModelConfig &
++  AzureModelConfig &
++  MinimaxModelConfig &
++  FishModelConfig &
++  InworldModelConfig &
++  PollyModelConfig &
++  KokoroModelConfig;
++
+ export type TTSPluginSettings = {
+   modelProvider: ModelProvider;
+   chunkType: "sentence" | "paragraph";
++  commentHandling: CommentHandling;
+   playbackSpeed: number;
+   cacheType: "local" | "vault";
+   cacheDurationMillis: number;
+   showPlayerView: PlayerViewMode;
+   showEditorActionButton: boolean;
+   autoScrollPlayerView: boolean;
++  /** Highlight the word currently being spoken */
++  highlightWords: boolean;
++  /** CSS color for the spoken word. Empty uses the theme default. */
++  highlightWordColor: string;
++  /** CSS color for the sentence being spoken. Empty uses the theme default. */
++  highlightSentenceColor: string;
++  highlightWordAnimation: WordHighlightAnimation;
+   version: number;
+   audioFolder: string;
+   audioExportDestination: AudioExportDestination;
+-} & (GeminiModelConfig &
+-  HumeModelConfig &
+-  OpenAIModelConfig &
+-  OpenAICompatModelConfig &
+-  ElevenLabsModelConfig &
+-  AzureModelConfig &
+-  MinimaxModelConfig &
+-  FishModelConfig &
+-  InworldModelConfig &
+-  PollyModelConfig);
++  /** Names of secrets (e.g. in Obsidian's keychain) that hold each credential */
++  secretNames: Partial<Record<SecretField, string>>;
++} & ProviderModelConfigs;
++
++export interface KokoroModelConfig {
++  /** base url of a Kokoro-FastAPI server, e.g. http://localhost:8880 */
++  kokoro_apiBase: string;
++  /** the voice to use, or a blend such as "af_bella+af_sky" */
++  kokoro_voice: string;
++}
+ 
+ export interface InworldModelConfig {
+   /** the API key to use */
+@@ -74,6 +116,19 @@ export interface OpenAIModelConfig {
+ /** Response formats supported by OpenAI-compatible TTS APIs */
+ export type OpenAICompatResponseFormat = "mp3" | "wav" | "pcm";
+ 
++export interface OpenAICompatProfile {
++  id: string;
++  name: string;
++  apiKey: string;
++  /** With a secret store, the secret holding this profile's key (apiKey stays empty) */
++  secretName?: string;
++  apiBase: string;
++  ttsModel: string;
++  ttsVoice: string;
++  responseFormat: OpenAICompatResponseFormat;
++  generationSpeed: number;
++}
++
+ export interface OpenAICompatModelConfig {
+   /** the API key to use. Not required */
+   openaicompat_apiKey: string;
+@@ -87,6 +142,10 @@ export interface OpenAICompatModelConfig {
+   openaicompat_responseFormat: OpenAICompatResponseFormat;
+   /** the generation speed to request from compatible TTS APIs. Defaults to 1. */
+   openaicompat_generationSpeed: number;
++  /** the active OpenAI-compatible profile id */
++  openaicompat_activeProfileId: string;
++  /** saved OpenAI-compatible endpoint profiles */
++  openaicompat_profiles: OpenAICompatProfile[];
+ }
+ 
+ export interface ElevenLabsModelConfig {
+@@ -202,18 +261,34 @@ export const modelProviders = [
+   "fish",
+   "inworld",
+   "polly",
++  "kokoro",
+ ] as const;
+ export type ModelProvider = (typeof modelProviders)[number];
+ 
++export const wordHighlightAnimations = [
++  "sweep",
++  "pop",
++  "glow",
++  "underline",
++  "none",
++] as const;
++export type WordHighlightAnimation = (typeof wordHighlightAnimations)[number];
++
+ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+   modelProvider: "openai",
+   chunkType: "sentence",
++  commentHandling: "read",
+   playbackSpeed: 1.0,
++  secretNames: {},
+   cacheDurationMillis: 1000 * 60 * 60 * 24 * 7, // 7 days
+   cacheType: "local",
+   showPlayerView: "always-mobile",
+   showEditorActionButton: true,
+   autoScrollPlayerView: true,
++  highlightWords: true,
++  highlightWordColor: "",
++  highlightSentenceColor: "",
++  highlightWordAnimation: "sweep",
+   // gemini
+   gemini_apiKey: "",
+   gemini_ttsModel: "gemini-3.8-flash-lite-tts",
+@@ -236,9 +311,11 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+   openaicompat_ttsVoice: "",
+   openaicompat_responseFormat: "mp3",
+   openaicompat_generationSpeed: 1,
++  openaicompat_activeProfileId: "",
++  openaicompat_profiles: [],
+   // elevenlabs
+   elevenlabs_apiKey: "",
+-  elevenlabs_model: "eleven_multilingual_v2",
++  elevenlabs_model: "eleven_v4",
+   elevenlabs_voice: "",
+   elevenlabs_stability: 0.5,
+   elevenlabs_similarity: 0.75,
+@@ -274,6 +351,10 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+   polly_voiceId: "Joanna",
+   polly_engine: "neural",
+ 
++  // kokoro
++  kokoro_apiBase: "http://localhost:8880",
++  kokoro_voice: "af_heart",
++
+   version: 2,
+   audioFolder: "aloud",
+   audioExportDestination: "download",
+@@ -281,6 +362,8 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+ 
+ export interface PluginSettingsStoreOptions {
+   onSettingsMigrated?: (migration: SettingsMigration) => void;
++  /** Optional device secret store (e.g. Obsidian's SecretStorage). */
++  secrets?: SecretStore;
+ }
+ 
+ export function migrateProviderSettings(
+@@ -311,6 +394,27 @@ export interface TTSPluginSettingsStore {
+     settings: Partial<TTSPluginSettings>,
+   ) => Promise<void>;
+   setSpeed(speed: number): void;
++  /** Whether credentials are kept in a secret store rather than in saved data */
++  readonly usesSecretStore: boolean;
++  /** Named secrets that this device's secret store doesn't have */
++  missingSecrets: MissingSecret[];
++  /** Points a credential field at a named secret (or clears it with null/empty string) */
++  setSecretName(
++    provider: ModelProvider,
++    field: SecretField,
++    name: string | null,
++  ): Promise<void>;
++  /** Re-reads secret values from the device secret store; returns true if anything changed */
++  refreshSecrets(): boolean;
++  /** Missing secrets required by `provider` (defaults to the active provider) */
++  getMissingSecrets(provider?: ModelProvider): MissingSecret[];
++}
++
++function sameMissingSecrets(a: MissingSecret[], b: MissingSecret[]): boolean {
++  return (
++    a.length === b.length &&
++    a.every((item, i) => item.field === b[i].field && item.name === b[i].name)
++  );
+ }
+ 
+ export async function pluginSettingsStore(
+@@ -318,18 +422,76 @@ export async function pluginSettingsStore(
+   saveData: (data: unknown) => Promise<void>,
+   options?: PluginSettingsStoreOptions,
+ ): Promise<TTSPluginSettingsStore> {
++  const parsed = parsePluginSettings(await loadData());
++  const secrets =
++    options?.secrets && withUsedNamesTaken(parsed, options.secrets);
++  let loaded = reconcileProfileKeys(parsed, secrets);
++  let needsInitialSave = loaded !== parsed;
++  let missing: MissingSecret[] = [];
++  if (secrets) {
++    const migration = migrateToSecrets(loaded, secrets);
++    needsInitialSave ||= migration.needsSave;
++    const resolution = resolveSecrets(migration.settings, secrets);
++    loaded = resolution.settings;
++    missing = resolution.missing;
++  }
++  const persist = (settings: TTSPluginSettings): Promise<void> =>
++    saveData(secrets ? withoutSecretValues(settings) : settings);
+   const store = observable(
+     {
+-      settings: parsePluginSettings(await loadData()),
++      settings: loaded,
++      usesSecretStore: !!secrets,
++      missingSecrets: missing,
+       apiKeyValid: undefined,
+       apiKeyError: undefined,
+       setApiKeyValidity(valid?: boolean, error?: string) {
+         this.apiKeyValid = valid;
+         this.apiKeyError = error;
+       },
++      refreshSecrets(): boolean {
++        if (!secrets) {
++          return false;
++        }
++        const { settings: resolved, missing: nextMissing } = resolveSecrets(
++          store.settings,
++          secrets,
++        );
++        let changed = !sameMissingSecrets(store.missingSecrets, nextMissing);
++        mobx.runInAction(() => {
++          for (const field of Object.keys(
++            store.settings.secretNames,
++          ) as SecretField[]) {
++            if (store.settings[field] !== resolved[field]) {
++              store.settings[field] = resolved[field];
++              changed = true;
++            }
++          }
++          if (!sameMissingSecrets(store.missingSecrets, nextMissing)) {
++            store.missingSecrets = nextMissing;
++          }
++        });
++        return changed;
++      },
++      getMissingSecrets(provider?: ModelProvider): MissingSecret[] {
++        return missingSecretsFor(
++          provider ?? store.settings.modelProvider,
++          store.missingSecrets,
++        );
++      },
+       checkApiKey: debounce(() => {
+         void (async () => {
++          store.refreshSecrets();
+           store.setApiKeyValidity(undefined, undefined);
++          const missingForProvider = store.getMissingSecrets(
++            store.settings.modelProvider,
++          );
++          if (missingForProvider.length > 0) {
++            store.setApiKeyValidity(
++              false,
++              formatMissingSecretMessage(missingForProvider[0].name),
++            );
++            return;
++          }
+           const error = await REGISTRY[
+             store.settings.modelProvider
+           ].validateConnection(store.settings);
+@@ -343,7 +505,7 @@ export async function pluginSettingsStore(
+         if (migrations.length === 0) {
+           return [];
+         }
+-        await saveData(store.settings);
++        await persist(store.settings);
+         for (const migration of migrations) {
+           if (migration.notice) {
+             options?.onSettingsMigrated?.(migration);
+@@ -354,19 +516,59 @@ export async function pluginSettingsStore(
+       updateSettings: async (
+         update: Partial<TTSPluginSettings>,
+       ): Promise<void> => {
+-        const model = REGISTRY[store.settings.modelProvider];
+-        const optionsBefore = model.convertToOptions(store.settings);
+         const providerBefore = store.settings.modelProvider;
++        const model = REGISTRY[providerBefore];
++        const optionsBefore = model.convertToOptions(store.settings);
++        const secretsBefore = providerSecretFields(providerBefore).map(
++          (field) => [store.settings[field], store.settings.secretNames[field]],
++        );
+         Object.assign(store.settings, update);
+-        const optionsAfter = model.convertToOptions(store.settings);
++        const providerAfter = store.settings.modelProvider;
++        const optionsAfter = REGISTRY[providerAfter].convertToOptions(
++          store.settings,
++        );
++        const secretsChanged =
++          providerBefore !== providerAfter ||
++          providerSecretFields(providerAfter).some(
++            (field, i) =>
++              store.settings[field] !== secretsBefore[i]?.[0] ||
++              store.settings.secretNames[field] !== secretsBefore[i]?.[1],
++          );
+         if (
+           optionsBefore.apiKey !== optionsAfter.apiKey ||
+           optionsBefore.apiUri !== optionsAfter.apiUri ||
+-          providerBefore !== store.settings.modelProvider
++          secretsChanged
+         ) {
+           store.checkApiKey();
+         }
+-        await saveData(store.settings);
++        await persist(store.settings);
++      },
++      async setSecretName(
++        provider: ModelProvider,
++        field: SecretField,
++        name: string | null,
++      ) {
++        const secretNames = { ...store.settings.secretNames };
++        const trimmed = name?.trim() || null;
++        if (trimmed) {
++          secretNames[field] = trimmed;
++        } else {
++          delete secretNames[field];
++        }
++        const value =
++          trimmed && secrets ? safeGetSecret(secrets, trimmed) : null;
++        mobx.runInAction(() => {
++          store.missingSecrets = store.missingSecrets.filter(
++            (secret) => secret.field !== field,
++          );
++          if (trimmed && value === null) {
++            store.missingSecrets.push({ field, name: trimmed });
++          }
++        });
++        await store.updateModelSpecificSettings(provider, {
++          secretNames,
++          [field]: value ?? "",
++        });
+       },
+       async updateModelSpecificSettings(
+         provider: ModelProvider,
+@@ -391,11 +593,15 @@ export async function pluginSettingsStore(
+       settings: observable,
+       apiKeyValid: observable,
+       apiKeyError: observable,
++      missingSecrets: observable,
+       setApiKeyValidity: action,
+       migrateSettings: action,
+       updateSettings: action,
+     },
+   );
++  if (needsInitialSave) {
++    await persist(store.settings);
++  }
+   await store.migrateSettings();
+   return store;
+ }
+@@ -426,6 +632,10 @@ const parsePluginSettings = (toParse: unknown): TTSPluginSettings => {
+   if (data.version < 2) {
+     data = migrateToVersion2(data);
+   }
++  data.secretNames = normalizeSecretNames(data.secretNames);
++  if (!Array.isArray(data.openaicompat_profiles)) {
++    data.openaicompat_profiles = [];
++  }
+   return data as unknown as TTSPluginSettings;
+ };
+ 
+diff --git a/src/player/buildTrack.test.ts b/src/player/buildTrack.test.ts
+new file mode 100644
+index 0000000..b4a8ce4
+--- /dev/null
++++ b/src/player/buildTrack.test.ts
+@@ -0,0 +1,66 @@
++import { describe, it, expect } from "vitest";
++import { buildTrack } from "./ActiveAudioText";
++
++function spokenChunks(text: string): string[] {
++  const track = buildTrack({
++    text,
++    filename: "note.md",
++    start: 0,
++    end: text.length,
++  });
++  return track.chunks.map((chunk) => chunk.text.trim());
++}
++
++describe("buildTrack", () => {
++  it("keeps a multi-sentence comment together in one chunk", () => {
++    const text =
++      "First sentence here. %% Comment one. Comment two. %% Last sentence here.";
++    expect(spokenChunks(text)).toEqual([
++      "First sentence here.",
++      "comment: Comment one. Comment two.",
++      "Last sentence here.",
++    ]);
++  });
++
++  it("drops skipped comments while keeping later chunks at their positions", () => {
++    const text =
++      "First sentence here. %% Hidden one. Hidden two. %% Last sentence here.";
++    const track = buildTrack(
++      { text, filename: "note.md", start: 0, end: text.length },
++      "sentence",
++      { comments: "skip" },
++    );
++    expect(track.chunks.map((chunk) => chunk.text.trim())).toEqual([
++      "First sentence here.",
++      "Last sentence here.",
++    ]);
++    expect(track.chunks[1].start).toEqual(text.indexOf(" Last"));
++  });
++
++  it("reads embedded text in place, anchored to the embed in the note", () => {
++    const text = "Intro sentence here. ![[Source]] Outro sentence here.";
++    const from = text.indexOf("![[");
++    const to = text.indexOf("]]") + 2;
++    const track = buildTrack({
++      text,
++      filename: "note.md",
++      start: 100,
++      end: 100 + text.length,
++      embeds: [
++        {
++          from,
++          to,
++          text: "The first embedded sentence. The second embedded sentence.",
++        },
++      ],
++    });
++    expect(
++      track.chunks.map((chunk) => [chunk.text.trim(), chunk.start, chunk.end]),
++    ).toEqual([
++      ["Intro sentence here.", 100, 100 + from],
++      ["The first embedded sentence.", 100 + from, 100 + to],
++      ["The second embedded sentence.", 100 + from, 100 + to],
++      ["Outro sentence here.", 100 + to, 100 + text.length],
++    ]);
++  });
++});
+diff --git a/src/player/onMultiTextChanged.ts b/src/player/onMultiTextChanged.ts
+index 80c617f..6ed5b7d 100644
+--- a/src/player/onMultiTextChanged.ts
++++ b/src/player/onMultiTextChanged.ts
+@@ -31,11 +31,15 @@ export function onMultiTextChanged(
+               track.end += text.length;
+               if (position < track.start) {
+                 track.start += text.length;
+-              } else {
++              } else if (!track.embedded) {
++                // embedded text isn't in the document, so only its range grows
+                 const split = position - track.start;
+                 const updatedText =
+                   track.text.slice(0, split) + text + track.text.slice(split);
+-                const cleanedText = cleanMarkup(updatedText);
++                const cleanedText = cleanMarkup(
++                  updatedText,
++                  track.cleanOptions,
++                );
+                 if (updatedText != track.rawText) {
+                   track.rawText = updatedText;
+                 }
+@@ -109,8 +113,9 @@ export function onMultiTextChanged(
+             //     return `${x}: '${(track as any)[x]}' -> '${(updates as any)[x]}'`;
+             //   }),
+             // );
+-            if (rawText !== undefined) {
+-              const cleanedText = cleanMarkup(rawText);
++            // embedded text isn't in the document, so only its range changes
++            if (rawText !== undefined && !track.embedded) {
++              const cleanedText = cleanMarkup(rawText, track.cleanOptions);
+ 
+               if (rawText != track.rawText) {
+                 track.rawText = rawText;
+diff --git a/src/player/openAICompatProfiles.ts b/src/player/openAICompatProfiles.ts
+new file mode 100644
+index 0000000..4573415
+--- /dev/null
++++ b/src/player/openAICompatProfiles.ts
+@@ -0,0 +1,119 @@
++import { defaultSecretName, type SecretStore } from "./secretSettings";
++import type { TTSPluginSettings } from "./TTSPluginSettings";
++
++/**
++ * `secrets`, but with every name the settings use counted as taken. A name synced
++ * from another device may be missing here, and must not be given another key.
++ */
++export function withUsedNamesTaken(
++  settings: TTSPluginSettings,
++  secrets: SecretStore,
++): SecretStore {
++  const names = [
++    ...Object.values(settings.secretNames),
++    ...settings.openaicompat_profiles.flatMap((profile) =>
++      profile.secretName ? [profile.secretName] : [],
++    ),
++  ];
++  return {
++    getSecret: (id) => secrets.getSecret(id),
++    setSecret: (id, value) => secrets.setSecret(id, value),
++    listSecrets: () => [...new Set([...secrets.listSecrets(), ...names])],
++  };
++}
++
++/** Stores a profile's key, returning its secret's name, or undefined on failure */
++function storeProfileKey(
++  apiKey: string,
++  secrets: SecretStore,
++): string | undefined {
++  try {
++    const existing = secrets
++      .listSecrets()
++      .find((name) => secrets.getSecret(name) === apiKey);
++    if (existing) {
++      return existing;
++    }
++    // Settings sync but secrets don't, so the name must not match one that
++    // holds a different key on another device
++    const suffix = Math.random().toString(36).slice(2, 10);
++    const name = `${defaultSecretName("openaicompat_apiKey")}-${suffix}`;
++    secrets.setSecret(name, apiKey);
++    return name;
++  } catch (ex) {
++    console.warn("Failed to move a profile's key to the secret store", ex);
++    return undefined;
++  }
++}
++
++/** Moves keys saved in plaintext inside profiles into the secret store. */
++function migrateProfileKeys(
++  settings: TTSPluginSettings,
++  secrets: SecretStore,
++): TTSPluginSettings {
++  let changed = false;
++  const openaicompat_profiles = settings.openaicompat_profiles.map(
++    (profile) => {
++      if (!profile.apiKey || profile.secretName) {
++        return profile;
++      }
++      const secretName = storeProfileKey(profile.apiKey, secrets);
++      if (!secretName) {
++        return profile;
++      }
++      changed = true;
++      return { ...profile, apiKey: "", secretName };
++    },
++  );
++  return changed ? { ...settings, openaicompat_profiles } : settings;
++}
++
++/**
++ * Earlier builds could load a profile but keep naming the previous profile's
++ * secret, which would send that key to the loaded profile's server.
++ */
++function dropOtherProfilesSecret(
++  settings: TTSPluginSettings,
++): TTSPluginSettings {
++  const name = settings.secretNames.openaicompat_apiKey;
++  const active = settings.openaicompat_profiles.find(
++    (profile) => profile.id === settings.openaicompat_activeProfileId,
++  );
++  if (!name || active?.secretName === name) {
++    return settings;
++  }
++  const owners = settings.openaicompat_profiles.filter(
++    (profile) => profile.secretName === name,
++  );
++  if (
++    !owners.length ||
++    owners.some((owner) => owner.apiBase === settings.openaicompat_apiBase)
++  ) {
++    return settings;
++  }
++  const secretNames = { ...settings.secretNames };
++  delete secretNames.openaicompat_apiKey;
++  // A saved plaintext key was typed for the current server. Otherwise the active
++  // profile's own key is right, as long as its server is unedited.
++  let openaicompat_apiKey = settings.openaicompat_apiKey;
++  if (
++    !openaicompat_apiKey &&
++    active?.apiBase === settings.openaicompat_apiBase
++  ) {
++    openaicompat_apiKey = active.apiKey;
++    if (active.secretName) {
++      secretNames.openaicompat_apiKey = active.secretName;
++    }
++  }
++  return { ...settings, secretNames, openaicompat_apiKey };
++}
++
++/** Repairs saved profiles' credentials. Returns `settings` itself if they're fine. */
++export function reconcileProfileKeys(
++  settings: TTSPluginSettings,
++  secrets?: SecretStore,
++): TTSPluginSettings {
++  return dropOtherProfilesSecret(
++    secrets ? migrateProfileKeys(settings, secrets) : settings,
++  );
++}
+diff --git a/src/player/secretSettings.test.ts b/src/player/secretSettings.test.ts
+new file mode 100644
+index 0000000..f21fecc
+--- /dev/null
++++ b/src/player/secretSettings.test.ts
+@@ -0,0 +1,142 @@
++import { describe, it, expect, vi } from "vitest";
++import { DEFAULT_SETTINGS } from "./TTSPluginSettings";
++import {
++  SecretStore,
++  migrateToSecrets,
++  missingSecretsFor,
++  resolveSecrets,
++  withoutSecretValues,
++} from "./secretSettings";
++
++function stubSecrets(initial: Record<string, string> = {}): SecretStore & {
++  values: Record<string, string>;
++} {
++  const values = { ...initial };
++  return {
++    values,
++    getSecret: (id) => values[id] ?? null,
++    setSecret: (id, secret) => {
++      values[id] = secret;
++    },
++    listSecrets: () => Object.keys(values),
++  };
++}
++
++describe("migrateToSecrets", () => {
++  it("moves a plaintext key into the keychain and records the secret's name", () => {
++    const secrets = stubSecrets();
++    const { settings, migrated, needsSave } = migrateToSecrets(
++      { ...DEFAULT_SETTINGS, openaicompat_apiKey: "sk-or-123" },
++      secrets,
++    );
++    expect(secrets.values).toEqual({
++      "aloud-openaicompat-api-key": "sk-or-123",
++    });
++    expect(settings.secretNames).toEqual({
++      openaicompat_apiKey: "aloud-openaicompat-api-key",
++    });
++    expect(migrated).toEqual(["openaicompat_apiKey"]);
++    expect(needsSave).toBe(true);
++  });
++
++  it("reuses an existing secret that already holds the same key", () => {
++    const secrets = stubSecrets({ openrouter: "sk-or-123" });
++    const { settings } = migrateToSecrets(
++      { ...DEFAULT_SETTINGS, openaicompat_apiKey: "sk-or-123" },
++      secrets,
++    );
++    expect(settings.secretNames.openaicompat_apiKey).toEqual("openrouter");
++    expect(secrets.values).toEqual({ openrouter: "sk-or-123" });
++  });
++
++  it("never overwrites a different secret that already has the default name", () => {
++    const secrets = stubSecrets({ "aloud-openaicompat-api-key": "sk-old" });
++    const { settings } = migrateToSecrets(
++      { ...DEFAULT_SETTINGS, openaicompat_apiKey: "sk-new" },
++      secrets,
++    );
++    expect(secrets.values["aloud-openaicompat-api-key"]).toEqual("sk-old");
++    expect(settings.secretNames.openaicompat_apiKey).toEqual(
++      "aloud-openaicompat-api-key-2",
++    );
++    expect(secrets.values["aloud-openaicompat-api-key-2"]).toEqual("sk-new");
++  });
++
++  it("preserves a synced plaintext key when secretNames points to a missing secret", () => {
++    const secrets = stubSecrets();
++    const { settings, migrated, needsSave } = migrateToSecrets(
++      {
++        ...DEFAULT_SETTINGS,
++        openai_apiKey: "sk-from-older-device",
++        secretNames: { openai_apiKey: "shared-openai" },
++      },
++      secrets,
++    );
++    expect(secrets.values["shared-openai"]).toEqual("sk-from-older-device");
++    expect(settings.secretNames.openai_apiKey).toEqual("shared-openai");
++    expect(migrated).toEqual(["openai_apiKey"]);
++    expect(needsSave).toBe(true);
++  });
++
++  it("keeps the existing keychain secret and schedules a scrub when synced plaintext also exists", () => {
++    const secrets = stubSecrets({ "shared-openai": "sk-keychain" });
++    const { settings, migrated, needsSave } = migrateToSecrets(
++      {
++        ...DEFAULT_SETTINGS,
++        openai_apiKey: "sk-stray-plaintext",
++        secretNames: { openai_apiKey: "shared-openai" },
++      },
++      secrets,
++    );
++    expect(secrets.values["shared-openai"]).toEqual("sk-keychain");
++    expect(migrated).toEqual([]);
++    expect(needsSave).toBe(true);
++    expect(withoutSecretValues(settings).openai_apiKey).toEqual("");
++  });
++
++  it("keeps plaintext untouched when writing to the secret store throws", () => {
++    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++    const secrets: SecretStore = {
++      getSecret: () => null,
++      setSecret: () => {
++        throw new Error("keychain locked");
++      },
++      listSecrets: () => [],
++    };
++    const { settings, migrated, needsSave } = migrateToSecrets(
++      { ...DEFAULT_SETTINGS, openai_apiKey: "sk-keep-me" },
++      secrets,
++    );
++    expect(migrated).toEqual([]);
++    expect(needsSave).toBe(false);
++    expect(settings.secretNames.openai_apiKey).toBeUndefined();
++    expect(withoutSecretValues(settings).openai_apiKey).toEqual("sk-keep-me");
++    warn.mockRestore();
++  });
++});
++
++describe("resolveSecrets and missingSecretsFor", () => {
++  it("fills keys from named secrets, reports missing ones, and maps them via REGISTRY", () => {
++    const secrets = stubSecrets({ openrouter: "sk-or-123" });
++    const { settings, missing } = resolveSecrets(
++      {
++        ...DEFAULT_SETTINGS,
++        secretNames: {
++          openaicompat_apiKey: "openrouter",
++          openai_apiKey: "aloud-openai-api-key",
++          polly_secretAccessKey: "aws-secret",
++        },
++      },
++      secrets,
++    );
++    expect(settings.openaicompat_apiKey).toEqual("sk-or-123");
++    expect(settings.openai_apiKey).toEqual("");
++    expect(missing).toEqual([
++      { field: "openai_apiKey", name: "aloud-openai-api-key" },
++      { field: "polly_secretAccessKey", name: "aws-secret" },
++    ]);
++    expect(missingSecretsFor("openai", missing)).toEqual([missing[0]]);
++    expect(missingSecretsFor("polly", missing)).toEqual([missing[1]]);
++    expect(missingSecretsFor("openaicompat", missing)).toEqual([]);
++  });
++});
+diff --git a/src/player/secretSettings.ts b/src/player/secretSettings.ts
+new file mode 100644
+index 0000000..ce5eed2
+--- /dev/null
++++ b/src/player/secretSettings.ts
+@@ -0,0 +1,237 @@
++import { REGISTRY } from "../models/registry";
++import type { SecretField } from "../models/tts-model";
++import type { ModelProvider, TTSPluginSettings } from "./TTSPluginSettings";
++
++/** Where secrets are kept, e.g. Obsidian's SecretStorage (per device, not synced) */
++export interface SecretStore {
++  getSecret(id: string): string | null;
++  setSecret(id: string, secret: string): void;
++  listSecrets(): string[];
++}
++
++export interface MissingSecret {
++  field: SecretField;
++  name: string;
++}
++
++export function allSecretFields(): SecretField[] {
++  const fields: SecretField[] = [];
++  for (const model of Object.values(REGISTRY)) {
++    if (model.secretFields) {
++      for (const field of model.secretFields) {
++        if (!fields.includes(field)) {
++          fields.push(field);
++        }
++      }
++    }
++  }
++  return fields;
++}
++
++export function providerSecretFields(
++  provider: ModelProvider,
++): readonly SecretField[] {
++  return REGISTRY[provider]?.secretFields ?? [];
++}
++
++/** Normalize persisted secretNames against missing, null, or non-string entries */
++export function normalizeSecretNames(
++  raw: unknown,
++): Partial<Record<SecretField, string>> {
++  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
++    return {};
++  }
++  const normalized: Partial<Record<SecretField, string>> = {};
++  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
++    if (typeof value === "string" && value.trim()) {
++      normalized[key as SecretField] = value;
++    }
++  }
++  return normalized;
++}
++
++export function safeGetSecret(secrets: SecretStore, id: string): string | null {
++  try {
++    return secrets.getSecret(id);
++  } catch (ex) {
++    console.warn(`Failed to read secret "${id}" from secret store`, ex);
++    return null;
++  }
++}
++
++function safeListSecrets(secrets: SecretStore): string[] | null {
++  try {
++    return secrets.listSecrets();
++  } catch (ex) {
++    console.warn("Failed to list secrets from secret store", ex);
++    return null;
++  }
++}
++
++function safeSetSecret(
++  secrets: SecretStore,
++  id: string,
++  value: string,
++): boolean {
++  try {
++    secrets.setSecret(id, value);
++    return true;
++  } catch (ex) {
++    console.warn(`Failed to write secret "${id}" to secret store`, ex);
++    return false;
++  }
++}
++
++/** The secret name a field's key is migrated to, e.g. "aloud-openai-api-key" */
++export function defaultSecretName(field: SecretField): string {
++  return (
++    "aloud-" +
++    field
++      .replace(/([a-z])([A-Z])/g, "$1-$2")
++      .replace(/_/g, "-")
++      .toLowerCase()
++  );
++}
++
++/** `base`, or `base-2`, `base-3`, ... if taken, so an existing secret is never overwritten */
++function unusedSecretName(base: string, takenNames: Set<string>): string {
++  let name = base;
++  for (let suffix = 2; takenNames.has(name); suffix++) {
++    name = `${base}-${suffix}`;
++  }
++  return name;
++}
++
++/**
++ * Moves plaintext keys into the secret store. Each migrated field records the
++ * secret's name in `secretNames`; its value stays in memory for this session.
++ * Also handles mixed-device sync where an older device wrote a plaintext key
++ * alongside an existing `secretNames` entry without overwriting existing secrets.
++ */
++export function migrateToSecrets(
++  settings: TTSPluginSettings,
++  secrets: SecretStore,
++  fields: readonly SecretField[] = allSecretFields(),
++): {
++  settings: TTSPluginSettings;
++  migrated: SecretField[];
++  needsSave: boolean;
++} {
++  const listed = safeListSecrets(secrets);
++  if (listed === null) {
++    return { settings, migrated: [], needsSave: false };
++  }
++  const taken = new Set(listed);
++  const secretNames = { ...settings.secretNames };
++  const migrated: SecretField[] = [];
++  let needsSave = false;
++
++  const findExistingMatch = (value: string): string | undefined =>
++    Array.from(taken).find((name) => safeGetSecret(secrets, name) === value);
++
++  for (const field of fields) {
++    const value = (settings[field] ?? "").trim();
++    if (!value) {
++      continue;
++    }
++    const existingName = secretNames[field];
++    if (existingName) {
++      // Mixed-device sync: older device wrote plaintext alongside a secret name.
++      if (safeGetSecret(secrets, existingName) !== null) {
++        // Keychain already holds a secret under this name; keep it and scrub plaintext.
++        needsSave = true;
++        continue;
++      }
++      // Secret name is missing on this device, so preserve the synced plaintext key in keychain.
++      const matched = findExistingMatch(value);
++      const targetName = matched ?? existingName;
++      if (!matched) {
++        if (!safeSetSecret(secrets, targetName, value)) {
++          continue;
++        }
++        taken.add(targetName);
++      }
++      secretNames[field] = targetName;
++      migrated.push(field);
++      needsSave = true;
++      continue;
++    }
++
++    // Reuse a secret that already holds this key (e.g. shared with another plugin).
++    const matched = findExistingMatch(value);
++    const name = matched ?? unusedSecretName(defaultSecretName(field), taken);
++    if (!matched) {
++      if (!safeSetSecret(secrets, name, value)) {
++        // Keep plaintext intact when keychain write fails so the key is never lost.
++        continue;
++      }
++      taken.add(name);
++    }
++    secretNames[field] = name;
++    migrated.push(field);
++    needsSave = true;
++  }
++
++  return {
++    settings: { ...settings, secretNames },
++    migrated,
++    needsSave,
++  };
++}
++
++/**
++ * Fills each field that names a secret with that secret's value. Secrets live
++ * per device, so a name synced from another device may be missing here.
++ */
++export function resolveSecrets(
++  settings: TTSPluginSettings,
++  secrets: SecretStore,
++  fields: readonly SecretField[] = allSecretFields(),
++): { settings: TTSPluginSettings; missing: MissingSecret[] } {
++  const resolved = { ...settings };
++  const missing: MissingSecret[] = [];
++  for (const field of fields) {
++    const name = settings.secretNames[field];
++    if (!name) {
++      continue;
++    }
++    const value = safeGetSecret(secrets, name);
++    if (value === null) {
++      resolved[field] = "";
++      missing.push({ field, name });
++    } else {
++      resolved[field] = value;
++    }
++  }
++  return { settings: resolved, missing };
++}
++
++/** The settings as they should be saved: credentials with a secret name are blanked */
++export function withoutSecretValues(
++  settings: TTSPluginSettings,
++  fields: readonly SecretField[] = allSecretFields(),
++): TTSPluginSettings {
++  const saved = { ...settings };
++  for (const field of fields) {
++    if (settings.secretNames[field]) {
++      saved[field] = "";
++    }
++  }
++  return saved;
++}
++
++/** The missing secrets that `provider` needs, derived from its TTSModel declaration */
++export function missingSecretsFor(
++  provider: ModelProvider,
++  missing: MissingSecret[],
++): MissingSecret[] {
++  const fields = providerSecretFields(provider);
++  if (fields.length === 0) {
++    return [];
++  }
++  return missing.filter((secret) => fields.includes(secret.field));
++}
++
++export function formatMissingSecretMessage(secretName: string): string {
++  return `The keychain secret "${secretName}" isn't on this device. Add it in your keychain settings or choose another in Aloud's settings.`;
++}
+diff --git a/src/util/audioProcessing.ts b/src/util/audioProcessing.ts
+index 034720e..b365f95 100644
+--- a/src/util/audioProcessing.ts
++++ b/src/util/audioProcessing.ts
+@@ -26,7 +26,7 @@ export async function convertToPlayableFormat(
+ 
+   if (audio.format === "wav") {
+     const mp3Data = await wavBufferToMp3Buffer(audio.data);
+-    return { data: mp3Data, format: "mp3" };
++    return { data: mp3Data, format: "mp3", wordTimings: audio.wordTimings };
+   }
+ 
+   if (audio.format === "pcm") {
+@@ -38,7 +38,7 @@ export async function convertToPlayableFormat(
+       channels: audio.pcmMetadata.channels,
+       bitDepth: audio.pcmMetadata.bitDepth,
+     });
+-    return { data: mp3Data, format: "mp3" };
++    return { data: mp3Data, format: "mp3", wordTimings: audio.wordTimings };
+   }
+ 
+   const unsupportedFormat: string = audio.format;
+diff --git a/src/util/cleanMarkdown.test.ts b/src/util/cleanMarkdown.test.ts
+index ce25235..bdf325c 100644
+--- a/src/util/cleanMarkdown.test.ts
++++ b/src/util/cleanMarkdown.test.ts
+@@ -189,6 +189,39 @@ This is the real content.`;
+     expect(cleaned).toEqual("first and then second");
+   });
+ 
++  it("should read an obsidian comment with a comment prefix", () => {
++    const md = "%% this is a comment %%";
++    const cleaned = cleanMarkup(md);
++    expect(cleaned).toEqual("comment: this is a comment");
++  });
++
++  it("should drop obsidian comments when comments are skipped", () => {
++    const md = "Before %% hidden note %% after";
++    const cleaned = cleanMarkup(md, { comments: "skip" });
++    expect(cleaned).toEqual("Before  after");
++  });
++
++  it("should treat an unclosed obsidian comment as running to the end", () => {
++    const md = "Visible text. %% the rest is hidden";
++    expect(cleanMarkup(md)).toEqual(
++      "Visible text. comment: the rest is hidden",
++    );
++    expect(cleanMarkup(md, { comments: "skip" })).toEqual("Visible text. ");
++  });
++
++  it("should not speak obsidian block ids", () => {
++    const md = "This sentence is the key block. ^key-block\nNext line";
++    const cleaned = cleanMarkup(md);
++    expect(cleaned).toEqual("This sentence is the key block.\nNext line");
++  });
++
++  it("should not speak a block id that starts the text or stands on its own line", () => {
++    expect(cleanMarkup("^key-block")).toEqual("");
++    expect(cleanMarkup("| a | b |\n^table-id\nAfter")).not.toContain(
++      "table-id",
++    );
++  });
++
+   it("should not remove text that just happens to have dashes", () => {
+     const md = `---not frontmatter---
+ Just some text with dashes`;
+diff --git a/src/util/cleanMarkdown.ts b/src/util/cleanMarkdown.ts
+index af2afe9..849300a 100644
+--- a/src/util/cleanMarkdown.ts
++++ b/src/util/cleanMarkdown.ts
+@@ -4,12 +4,28 @@
+  * Has miscellaneous additions to support weird stuff like Better Bibtex Citekeys
+  *
+  * */
+-export default function cleanMarkup(md: string) {
++export type CommentHandling = "read" | "skip";
++
++export interface CleanMarkupOptions {
++  /** How obsidian %% comments %% are spoken. Defaults to "read". */
++  comments?: CommentHandling;
++}
++
++export default function cleanMarkup(
++  md: string,
++  { comments = "read" }: CleanMarkupOptions = {},
++) {
+   let output = md || "";
+ 
+   // First, remove frontmatter (must be done before other transformations)
+   output = removeFrontMatter(output);
+ 
++  // Read obsidian %% comments %% with a spoken prefix, or drop them.
++  // Like obsidian, an unclosed %% comments out the rest of the text.
++  output = output.replace(/%%([\s\S]*?)(?:%%|$)/g, (_, comment: string) =>
++    comments === "skip" ? "" : `comment: ${comment.trim()}`,
++  );
++
+   // Convert LaTeX math to speakable text (before other markdown processing
+   // since $ can interfere with emphasis regexes)
+   output = output.replace(/\$\$([\s\S]*?)\$\$/g, (_, m) => cleanMath(m));
+@@ -46,6 +62,8 @@ export default function cleanMarkup(md: string) {
+         .replace(/^#/, "")
+         .replace("#", ", "),
+     )
++    // Remove obsidian block ids (" ^block-id" ending a line, or on a line of its own)
++    .replace(/(?:^|[ \t]+)\^[A-Za-z0-9-]+[ \t]*$/gm, "")
+     // Remove blockquotes
+     .replace(/^(\n)?\s{0,3}>\s?/gm, "$1")
+     // .replace(/(^|\n)\s{0,3}>\s?/g, '\n\n')
+diff --git a/src/util/expandEmbeds.test.ts b/src/util/expandEmbeds.test.ts
+new file mode 100644
+index 0000000..e5366c1
+--- /dev/null
++++ b/src/util/expandEmbeds.test.ts
+@@ -0,0 +1,52 @@
++import { describe, it, expect } from "vitest";
++import { EmbedLookup, expandEmbeds } from "./expandEmbeds";
++
++function lookupFrom(notes: Record<string, string>): EmbedLookup {
++  return async (link) => notes[link] ?? null;
++}
++
++describe("expandEmbeds", () => {
++  it("resolves an embed to the embedded note's text at the embed's position", async () => {
++    const text = "Intro ![[Source]] outro";
++    const embeds = await expandEmbeds(text, lookupFrom({ Source: "Hello." }));
++    expect(embeds).toEqual([{ from: 6, to: 17, text: "Hello." }]);
++  });
++
++  it("expands embeds inside embedded notes in place", async () => {
++    const embeds = await expandEmbeds(
++      "![[Outer]]",
++      lookupFrom({
++        Outer: "Outer starts. ![[Inner]] Outer ends.",
++        Inner: "Inner.",
++      }),
++    );
++    expect(embeds.map((embed) => embed.text)).toEqual([
++      "Outer starts. Inner. Outer ends.",
++    ]);
++  });
++
++  it("reads each note in an embed cycle only once", async () => {
++    const embeds = await expandEmbeds(
++      "![[Cycle A]]",
++      lookupFrom({
++        "Cycle A": "This is A. ![[Cycle B]]",
++        "Cycle B": "This is B. ![[Cycle A]]",
++      }),
++    );
++    expect(embeds.map((embed) => embed.text)).toEqual([
++      "This is A. This is B. ",
++    ]);
++  });
++
++  it("leaves embeds inside comments untouched, as obsidian doesn't render them", async () => {
++    const text = "Before %% ![[Source]] %% after";
++    const embeds = await expandEmbeds(text, lookupFrom({ Source: "Hello." }));
++    expect(embeds).toEqual([]);
++  });
++
++  it("leaves embeds inside code untouched", async () => {
++    const text = "```\n![[Source]]\n```\nand `![[Source]]` inline";
++    const embeds = await expandEmbeds(text, lookupFrom({ Source: "Hello." }));
++    expect(embeds).toEqual([]);
++  });
++});
+diff --git a/src/util/expandEmbeds.ts b/src/util/expandEmbeds.ts
+new file mode 100644
+index 0000000..40e88c9
+--- /dev/null
++++ b/src/util/expandEmbeds.ts
+@@ -0,0 +1,82 @@
++/**
++ * Returns the markdown text an embed link points to, or null when the target
++ * can't be read aloud (missing note, image, PDF, and so on).
++ */
++export type EmbedLookup = (link: string) => Promise<string | null>;
++
++/** An embed in a text, with the text it should be read as */
++export interface ResolvedEmbed {
++  /** offset of the embed's `!` in the text */
++  from: number;
++  /** offset just after the embed's closing `]]` */
++  to: number;
++  /** the embedded markdown */
++  text: string;
++}
++
++const EMBED_PATTERN = /!\[\[([^\]]+)\]\]/g;
++// Where obsidian shows embeds as text: a fenced block (to its closing fence, or
++// the end of the text), inline code, or a %% comment %% (unclosed runs to the end)
++const UNRENDERED_PATTERN =
++  /^(```|~~~)[\s\S]*?(?:^\1|(?![\s\S]))|`[^`\n]+`|%%[\s\S]*?(?:%%|(?![\s\S]))/gm;
++
++/** The text's ![[embeds]], skipping any inside code or comments */
++function embedMatches(text: string): RegExpMatchArray[] {
++  const unrendered = [...text.matchAll(UNRENDERED_PATTERN)].map((match) => ({
++    from: match.index!,
++    to: match.index! + match[0].length,
++  }));
++  return [...text.matchAll(EMBED_PATTERN)].filter(
++    (match) =>
++      !unrendered.some(
++        ({ from, to }) => match.index! >= from && match.index! < to,
++      ),
++  );
++}
++
++/** Finds the ![[embeds]] in a text and resolves each through the lookup */
++export async function expandEmbeds(
++  text: string,
++  lookup: EmbedLookup,
++): Promise<ResolvedEmbed[]> {
++  const embeds: ResolvedEmbed[] = [];
++  for (const match of embedMatches(text)) {
++    const embedded = await lookup(match[1]);
++    if (embedded !== null) {
++      embeds.push({
++        from: match.index!,
++        to: match.index! + match[0].length,
++        text: await inlineEmbeds(embedded, lookup, new Set([match[1]])),
++      });
++    }
++  }
++  return embeds;
++}
++
++/**
++ * Replaces each resolvable embed in a text with its (recursively expanded) text.
++ * `ancestors` holds the links being expanded around this text, so an embed that
++ * leads back to one of them is dropped instead of recursing forever.
++ */
++async function inlineEmbeds(
++  text: string,
++  lookup: EmbedLookup,
++  ancestors: Set<string>,
++): Promise<string> {
++  let output = "";
++  let lastIndex = 0;
++  for (const match of embedMatches(text)) {
++    output += text.slice(lastIndex, match.index);
++    lastIndex = match.index! + match[0].length;
++    const link = match[1];
++    if (ancestors.has(link)) {
++      continue;
++    }
++    const embedded = await lookup(link);
++    output +=
++      embedded === null
++        ? match[0]
++        : await inlineEmbeds(embedded, lookup, new Set([...ancestors, link]));
++  }
++  return output + text.slice(lastIndex);
++}
+diff --git a/src/util/wordTiming.test.ts b/src/util/wordTiming.test.ts
+new file mode 100644
+index 0000000..82e9ec3
+--- /dev/null
++++ b/src/util/wordTiming.test.ts
+@@ -0,0 +1,95 @@
++import { describe, expect, it } from "vitest";
++import {
++  estimateWordTimings,
++  findWordIndexAt,
++  mapTimingsToRawText,
++  tokenizeWords,
++  wordTimingsFromAlignment,
++} from "./wordTiming";
++
++describe("tokenizeWords", () => {
++  it("splits words and keeps contractions and hyphenation together", () => {
++    expect(tokenizeWords("It's a well-known **fact**, 3.5 times!")).toEqual([
++      { word: "It's", from: 0, to: 4 },
++      { word: "a", from: 5, to: 6 },
++      { word: "well-known", from: 7, to: 17 },
++      { word: "fact", from: 20, to: 24 },
++      { word: "3.5", from: 28, to: 31 },
++      { word: "times", from: 32, to: 37 },
++    ]);
++  });
++
++  it("handles non-latin scripts", () => {
++    expect(tokenizeWords("سلام دنیا").map((t) => t.word)).toEqual([
++      "سلام",
++      "دنیا",
++    ]);
++  });
++});
++
++describe("wordTimingsFromAlignment", () => {
++  it("uses the first and last character times of each word", () => {
++    const text = "Go now.";
++    const timings = wordTimingsFromAlignment({
++      characters: text.split(""),
++      character_start_times_seconds: [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
++      character_end_times_seconds: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
++    });
++    expect(timings).toEqual([
++      { word: "Go", start: 0, end: 0.2 },
++      { word: "now", start: 0.3, end: 0.6 },
++    ]);
++  });
++});
++
++describe("estimateWordTimings", () => {
++  it("spreads words across the duration in order", () => {
++    const timings = estimateWordTimings("One two, three.", 3);
++    expect(timings.map((t) => t.word)).toEqual(["One", "two", "three"]);
++    for (let i = 1; i < timings.length; i++) {
++      expect(timings[i].start).toBeGreaterThanOrEqual(timings[i - 1].end);
++    }
++    expect(timings.at(-1)!.end).toBeLessThanOrEqual(3);
++  });
++
++  it("returns nothing without a duration", () => {
++    expect(estimateWordTimings("Hello", 0)).toEqual([]);
++  });
++});
++
++describe("mapTimingsToRawText", () => {
++  it("maps cleaned words onto raw markdown offsets, skipping link urls", () => {
++    const raw = "See [the docs](https://example.com/page) **now**.";
++    const mapped = mapTimingsToRawText(raw, [
++      { word: "See", start: 0, end: 1 },
++      { word: "the", start: 1, end: 2 },
++      { word: "docs", start: 2, end: 3 },
++      { word: "now", start: 3, end: 4 },
++    ]);
++    expect(mapped.map((m) => raw.slice(m.from, m.to))).toEqual([
++      "See",
++      "the",
++      "docs",
++      "now",
++    ]);
++  });
++
++  it("skips words that cannot be found", () => {
++    const mapped = mapTimingsToRawText("Hello there", [
++      { word: "Hello", start: 0, end: 1 },
++      { word: "missing", start: 1, end: 2 },
++      { word: "there", start: 2, end: 3 },
++    ]);
++    expect(mapped.map((m) => m.start)).toEqual([0, 2]);
++  });
++});
++
++describe("findWordIndexAt", () => {
++  const words = [{ start: 0.2 }, { start: 0.5 }, { start: 1 }];
++  it("finds the last word that has started", () => {
++    expect(findWordIndexAt(words, 0.1)).toBe(-1);
++    expect(findWordIndexAt(words, 0.2)).toBe(0);
++    expect(findWordIndexAt(words, 0.7)).toBe(1);
++    expect(findWordIndexAt(words, 5)).toBe(2);
++  });
++});
+diff --git a/src/util/wordTiming.ts b/src/util/wordTiming.ts
+new file mode 100644
+index 0000000..aa7bb7f
+--- /dev/null
++++ b/src/util/wordTiming.ts
+@@ -0,0 +1,159 @@
++import type { WordTiming } from "../models/tts-model";
++
++export interface WordToken {
++  word: string;
++  /** offset of the first character, relative to the tokenized string */
++  from: number;
++  /** offset after the last character, relative to the tokenized string */
++  to: number;
++}
++
++export interface CharacterAlignment {
++  characters: string[];
++  character_start_times_seconds: number[];
++  character_end_times_seconds: number[];
++}
++
++/** A word in the source document, with its timing in the chunk's audio */
++export interface TimedWordRange {
++  /** offset relative to the chunk's raw text */
++  from: number;
++  /** offset relative to the chunk's raw text */
++  to: number;
++  start: number;
++  end: number;
++}
++
++const WORD_PATTERN = /[\p{L}\p{N}\p{M}]+(?:['’\-.][\p{L}\p{N}\p{M}]+)*/gu;
++
++export function tokenizeWords(text: string): WordToken[] {
++  const tokens: WordToken[] = [];
++  for (const match of text.matchAll(WORD_PATTERN)) {
++    const from = match.index ?? 0;
++    tokens.push({ word: match[0], from, to: from + match[0].length });
++  }
++  return tokens;
++}
++
++/** Converts per-character alignment (e.g. from ElevenLabs) into per-word timings */
++export function wordTimingsFromAlignment(
++  alignment: CharacterAlignment,
++): WordTiming[] {
++  const { characters } = alignment;
++  const starts = alignment.character_start_times_seconds;
++  const ends = alignment.character_end_times_seconds;
++  const charOffsets: number[] = [];
++  let text = "";
++  for (const ch of characters) {
++    charOffsets.push(text.length);
++    text += ch;
++  }
++  const charIndexAt = (offset: number): number => {
++    let lo = 0;
++    let hi = charOffsets.length - 1;
++    while (lo < hi) {
++      const mid = (lo + hi + 1) >> 1;
++      if (charOffsets[mid] <= offset) lo = mid;
++      else hi = mid - 1;
++    }
++    return lo;
++  };
++  return tokenizeWords(text).map((token) => ({
++    word: token.word,
++    start: starts[charIndexAt(token.from)] ?? 0,
++    end: ends[charIndexAt(token.to - 1)] ?? 0,
++  }));
++}
++
++/**
++ * Estimates word timings by distributing the audio duration across words,
++ * weighted by word length plus a pause for trailing punctuation.
++ */
++export function estimateWordTimings(
++  text: string,
++  durationSeconds: number,
++): WordTiming[] {
++  const tokens = tokenizeWords(text);
++  if (!tokens.length || !(durationSeconds > 0)) {
++    return [];
++  }
++  const weights = tokens.map((token, i) => {
++    const gap = text.slice(token.to, tokens[i + 1]?.from ?? text.length);
++    let pause = 0;
++    if (/[.!?;:]/.test(gap)) pause = 4;
++    else if (/[,—–]/.test(gap)) pause = 2;
++    return { speak: token.word.length + 2, pause };
++  });
++  const total = weights.reduce((sum, w) => sum + w.speak + w.pause, 0);
++  const lead = Math.min(0.1, durationSeconds * 0.03);
++  const perUnit = (durationSeconds - lead) / total;
++  let cursor = lead;
++  return tokens.map((token, i) => {
++    const start = cursor;
++    const end = start + weights[i].speak * perUnit;
++    cursor = end + weights[i].pause * perUnit;
++    return { word: token.word, start, end };
++  });
++}
++
++const normalize = (word: string): string =>
++  word.toLowerCase().replace(/[’]/g, "'");
++
++/**
++ * Maps timed words (from the cleaned text sent to TTS) back onto word positions
++ * in the raw document text, skipping markdown syntax such as link urls.
++ */
++export function mapTimingsToRawText(
++  rawText: string,
++  timings: WordTiming[],
++): TimedWordRange[] {
++  const rawTokens = tokenizeWords(rawText);
++  const result: TimedWordRange[] = [];
++  const LOOKAHEAD = 12;
++  let rawIndex = 0;
++  for (const timing of timings) {
++    const target = normalize(timing.word);
++    let found = -1;
++    for (
++      let j = rawIndex;
++      j < Math.min(rawTokens.length, rawIndex + LOOKAHEAD);
++      j++
++    ) {
++      if (normalize(rawTokens[j].word) === target) {
++        found = j;
++        break;
++      }
++    }
++    if (found === -1) {
++      continue;
++    }
++    result.push({
++      from: rawTokens[found].from,
++      to: rawTokens[found].to,
++      start: timing.start,
++      end: timing.end,
++    });
++    rawIndex = found + 1;
++  }
++  return result;
++}
++
++/** Returns the index of the word being spoken at `time`, or -1 before the first word */
++export function findWordIndexAt(
++  words: { start: number }[],
++  time: number,
++): number {
++  let lo = 0;
++  let hi = words.length - 1;
++  let found = -1;
++  while (lo <= hi) {
++    const mid = (lo + hi) >> 1;
++    if (words[mid].start <= time) {
++      found = mid;
++      lo = mid + 1;
++    } else {
++      hi = mid - 1;
++    }
++  }
++  return found;
++}
+diff --git a/ui/codemirror/TTSWordHighlight.test.ts b/ui/codemirror/TTSWordHighlight.test.ts
+new file mode 100644
+index 0000000..8e5d040
+--- /dev/null
++++ b/ui/codemirror/TTSWordHighlight.test.ts
+@@ -0,0 +1,25 @@
++import { describe, it, expect } from "vitest";
++import { AudioSink, AudioStore, AudioTextChunk } from "open-tts";
++import { computeWordHighlight } from "./TTSWordHighlight";
++
++function playing(chunk: AudioTextChunk, currentTime: number) {
++  const player = {
++    activeText: { currentChunk: chunk },
++  } as unknown as AudioStore;
++  const sink = { currentTime } as unknown as AudioSink;
++  return computeWordHighlight(player, sink, 1);
++}
++
++describe("computeWordHighlight", () => {
++  it("does not highlight words for text read from an embed", () => {
++    const chunk = new AudioTextChunk({
++      rawText: "The embedded sentence.",
++      start: 21,
++      end: 32,
++      embedded: true,
++    });
++    chunk.timelineStartSeconds = 0;
++    chunk.duration = 2;
++    expect(playing(chunk, 0.5)).toBeNull();
++  });
++});
+diff --git a/ui/codemirror/TTSWordHighlight.ts b/ui/codemirror/TTSWordHighlight.ts
+new file mode 100644
+index 0000000..67042e1
+--- /dev/null
++++ b/ui/codemirror/TTSWordHighlight.ts
+@@ -0,0 +1,281 @@
++import { Extension, StateEffect, StateField } from "@codemirror/state";
++import {
++  Decoration,
++  DecorationSet,
++  EditorView,
++  PluginValue,
++  ViewPlugin,
++} from "@codemirror/view";
++import * as mobx from "mobx";
++import {
++  AudioSink,
++  AudioStore,
++  AudioTextChunk,
++  TimedWordRange,
++  TTSPluginSettings,
++  WordTiming,
++  estimateWordTimings,
++  findWordIndexAt,
++  mapTimingsToRawText,
++} from "open-tts";
++
++export interface WordHighlightRange {
++  from: number;
++  to: number;
++  /** how long the word is spoken for, in wall-clock seconds */
++  durationSeconds: number;
++}
++
++const DEFAULT_WORD_COLOR = "rgb(168, 85, 247)";
++const IDLE_POLL_MILLIS = 250;
++
++export const setWordHighlight = StateEffect.define<WordHighlightRange | null>();
++
++function createWordHighlightField(
++  settings: TTSPluginSettings,
++): StateField<DecorationSet> {
++  return StateField.define<DecorationSet>({
++    create() {
++      return Decoration.none;
++    },
++    update(value, tr): DecorationSet {
++      let next = tr.docChanged ? value.map(tr.changes) : value;
++      for (const effect of tr.effects) {
++        if (!effect.is(setWordHighlight)) {
++          continue;
++        }
++        const range = effect.value;
++        if (!range || range.from >= range.to) {
++          next = Decoration.none;
++          continue;
++        }
++        const duration = Math.min(Math.max(range.durationSeconds, 0.08), 0.6);
++        next = Decoration.set([
++          Decoration.mark({
++            class: `tts-cm-word-now tts-word-anim-${settings.highlightWordAnimation}`,
++            attributes: {
++              style: `--tts-word-duration: ${duration.toFixed(3)}s`,
++            },
++          }).range(range.from, range.to),
++        ]);
++      }
++      return next;
++    },
++    provide: (field) => EditorView.decorations.from(field),
++  });
++}
++
++interface CachedWords {
++  rawText: string;
++  timings: WordTiming[] | undefined;
++  duration: number | undefined;
++  words: TimedWordRange[];
++}
++
++const wordCache = new WeakMap<AudioTextChunk, CachedWords>();
++
++/** Returns the chunk's words with timings, preferring provider alignment over estimates */
++function getTimedWords(chunk: AudioTextChunk): TimedWordRange[] {
++  const cached = wordCache.get(chunk);
++  const providerTimings = chunk.audio?.wordTimings;
++  if (
++    cached &&
++    cached.rawText === chunk.rawText &&
++    cached.duration === chunk.duration &&
++    (cached.timings === providerTimings || !chunk.audio)
++  ) {
++    return cached.words;
++  }
++  const timings =
++    providerTimings ??
++    (chunk.duration ? estimateWordTimings(chunk.text, chunk.duration) : []);
++  const words = mapTimingsToRawText(chunk.rawText, timings);
++  wordCache.set(chunk, {
++    rawText: chunk.rawText,
++    timings: providerTimings,
++    duration: chunk.duration,
++    words,
++  });
++  return words;
++}
++
++export function computeWordHighlight(
++  player: AudioStore,
++  sink: AudioSink,
++  playbackSpeed: number,
++): WordHighlightRange | null {
++  const chunk = player.activeText?.currentChunk;
++  // Embedded text isn't in the document, so there are no words of it to mark;
++  // the sentence highlight still covers the embed.
++  if (!chunk || chunk.embedded || chunk.timelineStartSeconds == null) {
++    return null;
++  }
++  const time = sink.currentTime - chunk.timelineStartSeconds;
++  if (time < 0) {
++    return null;
++  }
++  const words = getTimedWords(chunk);
++  const index = findWordIndexAt(words, time);
++  if (index < 0) {
++    return null;
++  }
++  const word = words[index];
++  return {
++    from: chunk.start + word.from,
++    to: chunk.start + word.to,
++    durationSeconds: (word.end - word.start) / (playbackSpeed || 1),
++  };
++}
++
++function applyHighlightColors(
++  dom: HTMLElement,
++  settings: TTSPluginSettings,
++): void {
++  dom.style.setProperty(
++    "--tts-word-color",
++    settings.highlightWordColor || DEFAULT_WORD_COLOR,
++  );
++  if (settings.highlightSentenceColor) {
++    dom.style.setProperty(
++      "--tts-sentence-color",
++      settings.highlightSentenceColor,
++    );
++    dom.dataset.ttsSentenceColor = "custom";
++  } else {
++    dom.style.removeProperty("--tts-sentence-color");
++    delete dom.dataset.ttsSentenceColor;
++  }
++}
++
++function createWordHighlightPlugin(
++  player: AudioStore,
++  sink: AudioSink,
++  settings: TTSPluginSettings,
++  getActiveEditor: () => EditorView | undefined,
++) {
++  return ViewPlugin.define((view): PluginValue => {
++    let current: WordHighlightRange | null = null;
++    let frame: number | undefined;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    let destroyed = false;
++
++    const disposeColors = mobx.autorun(() =>
++      applyHighlightColors(view.dom, settings),
++    );
++
++    const tick = () => {
++      frame = undefined;
++      timer = undefined;
++      if (destroyed) {
++        return;
++      }
++      const next =
++        settings.highlightWords && getActiveEditor() === view
++          ? computeWordHighlight(player, sink, settings.playbackSpeed)
++          : null;
++      const valid = !next || next.to <= view.state.doc.length;
++      const target = valid ? next : null;
++      if (target?.from !== current?.from || target?.to !== current?.to) {
++        current = target;
++        view.dispatch({ effects: setWordHighlight.of(target) });
++      }
++      if (sink.isPlaying) {
++        frame = requestAnimationFrame(tick);
++      } else {
++        timer = setTimeout(tick, IDLE_POLL_MILLIS);
++      }
++    };
++    timer = setTimeout(tick, 0);
++
++    return {
++      destroy() {
++        destroyed = true;
++        if (frame !== undefined) cancelAnimationFrame(frame);
++        if (timer !== undefined) clearTimeout(timer);
++        disposeColors();
++      },
++    };
++  });
++}
++
++const sweep = (size: string) =>
++  `linear-gradient(var(--tts-word-bg), var(--tts-word-bg)) left / ${size} no-repeat`;
++
++const wordHighlightTheme = EditorView.baseTheme({
++  "&": {
++    "--tts-word-bg":
++      "color-mix(in srgb, var(--tts-word-color) 45%, transparent)",
++  },
++  "&[data-tts-sentence-color] .tts-cm-playing-now": {
++    backgroundColor:
++      "color-mix(in srgb, var(--tts-sentence-color) 35%, transparent)",
++  },
++  "&[data-tts-sentence-color] .tts-cm-playing-before, &[data-tts-sentence-color] .tts-cm-playing-after":
++    {
++      backgroundColor:
++        "color-mix(in srgb, var(--tts-sentence-color) 14%, transparent)",
++    },
++  ".tts-cm-playing-now, .tts-cm-playing-before, .tts-cm-playing-after": {
++    transition: "background-color 0.3s ease",
++  },
++  ".tts-cm-word-now": {
++    borderRadius: "3px",
++    boxDecorationBreak: "clone",
++    WebkitBoxDecorationBreak: "clone",
++  },
++  ".tts-word-anim-none, .tts-word-anim-pop, .tts-word-anim-glow": {
++    backgroundColor: "var(--tts-word-bg)",
++  },
++  ".tts-word-anim-sweep": {
++    background: sweep("100% 100%"),
++    animation: "tts-word-sweep var(--tts-word-duration, 0.25s) ease-out",
++  },
++  ".tts-word-anim-pop": {
++    animation: "tts-word-pop 0.28s cubic-bezier(0.2, 0.9, 0.3, 1.3)",
++  },
++  ".tts-word-anim-glow": {
++    textShadow: "0 0 10px var(--tts-word-color)",
++    animation: "tts-word-glow 0.35s ease-out",
++  },
++  ".tts-word-anim-underline": {
++    background:
++      "linear-gradient(var(--tts-word-color), var(--tts-word-color)) left bottom / 100% 2px no-repeat",
++    animation: "tts-word-underline var(--tts-word-duration, 0.25s) ease-out",
++  },
++  "@keyframes tts-word-sweep": {
++    from: { backgroundSize: "0% 100%" },
++    to: { backgroundSize: "100% 100%" },
++  },
++  "@keyframes tts-word-pop": {
++    from: {
++      backgroundColor: "transparent",
++      boxShadow: "0 0 0 0 var(--tts-word-bg)",
++    },
++    "50%": { boxShadow: "0 0 0 4px var(--tts-word-bg)" },
++    to: { boxShadow: "0 0 0 0 transparent" },
++  },
++  "@keyframes tts-word-glow": {
++    from: { textShadow: "0 0 0 transparent", backgroundColor: "transparent" },
++  },
++  "@keyframes tts-word-underline": {
++    from: { backgroundSize: "0% 2px" },
++    to: { backgroundSize: "100% 2px" },
++  },
++  "@media (prefers-reduced-motion: reduce)": {
++    ".tts-cm-word-now": { animation: "none" },
++  },
++});
++
++/** Highlights the word currently being spoken, following audio playback time */
++export function createWordHighlightExtension(
++  player: AudioStore,
++  sink: AudioSink,
++  settings: TTSPluginSettings,
++  getActiveEditor: () => EditorView | undefined,
++): Extension {
++  return [
++    createWordHighlightField(settings),
++    createWordHighlightPlugin(player, sink, settings, getActiveEditor),
++    wordHighlightTheme,
++  ];
++}
+diff --git a/ui/components/TTSSettingsTabComponent.tsx b/ui/components/TTSSettingsTabComponent.tsx
+index 1cb3131..48b7054 100644
+--- a/ui/components/TTSSettingsTabComponent.tsx
++++ b/ui/components/TTSSettingsTabComponent.tsx
+@@ -1,16 +1,18 @@
+ import { observer } from "mobx-react-lite";
+ import * as React from "react";
+-import { AudioStore } from "open-tts";
++import { AudioStore, CommentHandling } from "open-tts";
+ import {
+   AudioExportDestination,
+   ModelProvider,
+   PlayerViewMode,
+   TTSPluginSettingsStore,
++  WordHighlightAnimation,
+   audioExportDestinations,
+   isAudioExportDestination,
+   isPlayerViewMode,
+   modelProviders,
+   playViewModes,
++  wordHighlightAnimations,
+ } from "open-tts";
+ import { IconButton, Spinner } from "./IconButton";
+ import { Play, Pause } from "lucide-react";
+@@ -27,6 +29,7 @@ import { MinimaxSettings } from "./settings/providers/provider-minimax";
+ import { InworldSettings } from "./settings/providers/provider-inworld";
+ import { PollySettings } from "./settings/providers/provider-polly";
+ import { FishSettings } from "./settings/providers/provider-fish";
++import { KokoroSettings } from "./settings/providers/provider-kokoro";
+ 
+ const providerSettingsViews: Record<
+   ModelProvider,
+@@ -37,6 +40,7 @@ const providerSettingsViews: Record<
+   gemini: GeminiSettings,
+   hume: HumeSettings,
+   inworld: InworldSettings,
++  kokoro: KokoroSettings,
+   minimax: MinimaxSettings,
+   fish: FishSettings,
+   openai: OpenAISettings,
+@@ -55,6 +59,7 @@ export const PROVIDER_LABELS: Record<ModelProvider, string> = {
+   fish: "Fish Audio",
+   inworld: "Inworld",
+   polly: "AWS Polly",
++  kokoro: "Kokoro (Self-Hosted)",
+ };
+ 
+ export const TTSProviderSettings: React.FC<{
+@@ -62,7 +67,7 @@ export const TTSProviderSettings: React.FC<{
+ }> = observer(({ store }) => {
+   React.useEffect(() => {
+     void store.migrateSettings();
+-    if (store.apiKeyValid === undefined) {
++    if (store.refreshSecrets() || store.apiKeyValid === undefined) {
+       store.checkApiKey();
+     }
+   }, [store]);
+@@ -91,6 +96,10 @@ export const TTSSettingsTabComponent: React.FC<{
+         <EditorActionButtonToggle store={store} />
+       </SettingSection>
+ 
++      <SettingSection title="Playback Highlighting">
++        <TTSHighlightSettings store={store} />
++      </SettingSection>
++
+       <SettingSection title="Storage">
+         <CacheDuration store={store} player={player} />
+         <AudioFolderComponent store={store} />
+@@ -108,28 +117,53 @@ const AudioOptions: React.FC<{
+   store: TTSPluginSettingsStore;
+ }> = observer(({ store }) => {
+   return (
+-    <div className="setting-item">
+-      <div className="setting-item-info">
+-        <div className="setting-item-name">Text Chunking</div>
+-        <div className="setting-item-description">
+-          Split text into sentences or paragraphs for playback.
++    <>
++      <div className="setting-item">
++        <div className="setting-item-info">
++          <div className="setting-item-name">Text Chunking</div>
++          <div className="setting-item-description">
++            Split text into sentences or paragraphs for playback.
++          </div>
++        </div>
++        <div className="setting-item-control">
++          <select
++            className="dropdown"
++            value={store.settings.chunkType}
++            onChange={(e) =>
++              void store.updateSettings({
++                chunkType: e.target.value as "sentence" | "paragraph",
++              })
++            }
++          >
++            <option value="sentence">Sentence</option>
++            <option value="paragraph">Paragraph</option>
++          </select>
+         </div>
+       </div>
+-      <div className="setting-item-control">
+-        <select
+-          className="dropdown"
+-          value={store.settings.chunkType}
+-          onChange={(e) => {
+-            void store.updateSettings({
+-              chunkType: e.target.value as "sentence" | "paragraph",
+-            });
+-          }}
+-        >
+-          <option value="sentence">Sentence</option>
+-          <option value="paragraph">Paragraph</option>
+-        </select>
++      <div className="setting-item">
++        <div className="setting-item-info">
++          <div className="setting-item-name">Comments</div>
++          <div className="setting-item-description">
++            Read %% comments %% aloud with a &quot;comment:&quot; prefix, or
++            skip them as reading view does.
++          </div>
++        </div>
++        <div className="setting-item-control">
++          <select
++            className="dropdown"
++            value={store.settings.commentHandling}
++            onChange={(e) =>
++              void store.updateSettings({
++                commentHandling: e.target.value as CommentHandling,
++              })
++            }
++          >
++            <option value="read">Read aloud</option>
++            <option value="skip">Skip</option>
++          </select>
++        </div>
+       </div>
+-    </div>
++    </>
+   );
+ });
+ 
+@@ -243,6 +277,112 @@ const PlayerDisplayMode: React.FC<{
+   );
+ });
+ 
++const animationLabels: Record<WordHighlightAnimation, string> = {
++  sweep: "Sweep",
++  pop: "Pop",
++  glow: "Glow",
++  underline: "Underline",
++  none: "None",
++};
++
++export const TTSHighlightSettings: React.FC<{
++  store: TTSPluginSettingsStore;
++}> = observer(({ store }) => {
++  const { settings } = store;
++  return (
++    <>
++      <div className="setting-item mod-toggle">
++        <div className="setting-item-info">
++          <div className="setting-item-name">Highlight Spoken Word</div>
++          <div className="setting-item-description">
++            Highlight each word as it is spoken. ElevenLabs and Kokoro use exact
++            word timings; other providers use an estimate.
++          </div>
++        </div>
++        <div className="setting-item-control">
++          <label
++            className={`checkbox-container${settings.highlightWords ? " is-enabled" : ""}`}
++          >
++            <input
++              type="checkbox"
++              checked={settings.highlightWords}
++              onChange={(e) =>
++                void store.updateSettings({ highlightWords: e.target.checked })
++              }
++            />
++          </label>
++        </div>
++      </div>
++      <ColorSetting
++        name="Word Color"
++        description="The color of the word currently being spoken."
++        value={settings.highlightWordColor}
++        fallback="#a855f7"
++        onChange={(highlightWordColor) =>
++          store.updateSettings({ highlightWordColor })
++        }
++      />
++      <ColorSetting
++        name="Sentence Color"
++        description="The color of the sentence currently being spoken. The rest of the selection uses a lighter shade."
++        value={settings.highlightSentenceColor}
++        fallback="#800080"
++        onChange={(highlightSentenceColor) =>
++          store.updateSettings({ highlightSentenceColor })
++        }
++      />
++      <div className="setting-item">
++        <div className="setting-item-info">
++          <div className="setting-item-name">Word Animation</div>
++          <div className="setting-item-description">
++            How the highlight moves onto each new word.
++          </div>
++        </div>
++        <div className="setting-item-control">
++          <OptionSelect
++            options={wordHighlightAnimations.map((value) => ({
++              label: animationLabels[value],
++              value,
++            }))}
++            value={settings.highlightWordAnimation}
++            onChange={(value) =>
++              store.updateSettings({
++                highlightWordAnimation: value as WordHighlightAnimation,
++              })
++            }
++          />
++        </div>
++      </div>
++    </>
++  );
++});
++
++const ColorSetting: React.FC<{
++  name: string;
++  description: string;
++  value: string;
++  fallback: string;
++  onChange: (value: string) => void;
++}> = ({ name, description, value, fallback, onChange }) => {
++  return (
++    <div className="setting-item">
++      <div className="setting-item-info">
++        <div className="setting-item-name">{name}</div>
++        <div className="setting-item-description">{description}</div>
++      </div>
++      <div className="setting-item-control">
++        {value && <button onClick={() => onChange("")}>Reset to theme</button>}
++        <input
++          type="color"
++          aria-label={name}
++          value={value || fallback}
++          onChange={(e) => onChange(e.target.value)}
++        />
++      </div>
++    </div>
++  );
++};
++
+ const EditorActionButtonToggle: React.FC<{
+   store: TTSPluginSettingsStore;
+ }> = observer(({ store }) => {
+diff --git a/ui/components/settings/api-key-component.tsx b/ui/components/settings/api-key-component.tsx
+index ed0505a..d908103 100644
+--- a/ui/components/settings/api-key-component.tsx
++++ b/ui/components/settings/api-key-component.tsx
+@@ -1,13 +1,17 @@
+ import { observer } from "mobx-react-lite";
+ import React from "react";
+-import { ModelProvider, TTSPluginSettingsStore } from "open-tts";
++import { ModelProvider, SecretField, TTSPluginSettingsStore } from "open-tts";
++import {
++  SecretPickerContext,
++  SecretPickerHandle,
++} from "../../util/SecretPickerContext";
+ import { IconButton, TooltipSpan, Spinner } from "../IconButton";
+ import { Check, AlertCircle } from "lucide-react";
+ 
+ export interface ApiKeyComponentProps {
+   store: TTSPluginSettingsStore;
+   provider: ModelProvider;
+-  fieldName: keyof TTSPluginSettingsStore["settings"];
++  fieldName: SecretField;
+   displayName: string;
+   helpUrl?: string;
+   helpText?: React.ReactNode;
+@@ -25,6 +29,11 @@ export const ApiKeyComponent: React.FC<ApiKeyComponentProps> = observer(
+     showValidation = false,
+   }) => {
+     const [showPassword, setShowPassword] = React.useState(false);
++    const renderSecretPicker = React.useContext(SecretPickerContext);
++    const useSecretPicker = store.usesSecretStore && !!renderSecretPicker;
++    const missing = store.missingSecrets.find(
++      (secret) => secret.field === fieldName,
++    );
+ 
+     let validIcon: string | null = null;
+     if (showValidation) {
+@@ -71,6 +80,12 @@ export const ApiKeyComponent: React.FC<ApiKeyComponentProps> = observer(
+         <div className="setting-item-info">
+           <div className="setting-item-name">{displayName}</div>
+           <div className="setting-item-description">{description}</div>
++          {missing && (
++            <div className="setting-item-description tts-secret-missing">
++              Secret &quot;{missing.name}&quot; isn&apos;t on this device. Add
++              it in your keychain settings or choose another.
++            </div>
++          )}
+         </div>
+         <div className="setting-item-control">
+           {validIcon &&
+@@ -89,24 +104,69 @@ export const ApiKeyComponent: React.FC<ApiKeyComponentProps> = observer(
+                 ) : null}
+               </TooltipSpan>
+             ))}
+-          <input
+-            type={showPassword ? "text" : "password"}
+-            placeholder="API Key"
+-            aria-label={displayName}
+-            value={store.settings[fieldName] as string}
+-            onChange={onChange}
+-            className={
+-              showValidation && validIcon === "alert-circle"
+-                ? "tts-error-input"
+-                : ""
+-            }
+-          />
+-          <IconButton
+-            icon={showPassword ? "eye-off" : "eye"}
+-            onClick={() => setShowPassword(!showPassword)}
+-          />
++          {useSecretPicker && renderSecretPicker ? (
++            <SecretPicker
++              render={renderSecretPicker}
++              value={store.settings.secretNames[fieldName] ?? ""}
++              onChange={(name) =>
++                void store.setSecretName(provider, fieldName, name)
++              }
++            />
++          ) : (
++            <>
++              <input
++                type={showPassword ? "text" : "password"}
++                placeholder="API Key"
++                aria-label={displayName}
++                value={store.settings[fieldName]}
++                onChange={onChange}
++                className={
++                  showValidation && validIcon === "alert-circle"
++                    ? "tts-error-input"
++                    : ""
++                }
++              />
++              <IconButton
++                icon={showPassword ? "eye-off" : "eye"}
++                onClick={() => setShowPassword(!showPassword)}
++              />
++            </>
++          )}
+         </div>
+       </div>
+     );
+   },
+ );
++
++const SecretPicker: React.FC<{
++  render: NonNullable<React.ContextType<typeof SecretPickerContext>>;
++  value: string;
++  onChange: (name: string | null) => void;
++}> = ({ render, value, onChange }) => {
++  const ref = React.useRef<HTMLDivElement>(null);
++  const handleRef = React.useRef<SecretPickerHandle | null>(null);
++  const initialValueRef = React.useRef(value);
++  const onChangeRef = React.useRef(onChange);
++  onChangeRef.current = onChange;
++
++  React.useEffect(() => {
++    if (!ref.current) {
++      return;
++    }
++    const handle = render(ref.current, initialValueRef.current, (name) =>
++      onChangeRef.current(name),
++    );
++    handleRef.current = handle;
++    return () => {
++      handleRef.current = null;
++      handle.destroy();
++    };
++  }, [render]);
++
++  React.useEffect(() => {
++    initialValueRef.current = value;
++    handleRef.current?.update(value);
++  }, [value]);
++
++  return <div className="tts-secret-picker" ref={ref} />;
++};
+diff --git a/ui/components/settings/providers/provider-elevenlabs.tsx b/ui/components/settings/providers/provider-elevenlabs.tsx
+index f90d5c4..55592dd 100644
+--- a/ui/components/settings/providers/provider-elevenlabs.tsx
++++ b/ui/components/settings/providers/provider-elevenlabs.tsx
+@@ -44,9 +44,11 @@ export const ElevenLabsSettings = observer(
+ 
+ // Add fallback options if no API key
+ const fallbackOptions = [
++  { name: "Eleven v4", id: "eleven_v4" },
++  { name: "Eleven v4 Turbo", id: "eleven_v4_turbo" },
+   { name: "Eleven Multilingual v2", id: "eleven_multilingual_v2" },
+-  { name: "Eleven Flash v2.5", id: "eleven_flash_v2.5" },
+-  { name: "Eleven Turbo v2.5", id: "eleven_turbo_v2.5" },
++  { name: "Eleven Flash v2.5", id: "eleven_flash_v2_5" },
++  { name: "Eleven Turbo v2.5", id: "eleven_turbo_v2_5" },
+   { name: "Eleven v3", id: "eleven_v3" },
+ ];
+ 
+diff --git a/ui/components/settings/providers/provider-kokoro.tsx b/ui/components/settings/providers/provider-kokoro.tsx
+new file mode 100644
+index 0000000..4abe78d
+--- /dev/null
++++ b/ui/components/settings/providers/provider-kokoro.tsx
+@@ -0,0 +1,73 @@
++import { observer } from "mobx-react-lite";
++import React from "react";
++import { TTSPluginSettingsStore, listKokoroVoices } from "open-tts";
++import { OptionSelectSetting, TextInputSetting } from "../setting-components";
++
++export const KokoroSettings = observer(
++  ({ store }: { store: TTSPluginSettingsStore }) => {
++    return (
++      <>
++        <TextInputSetting
++          name="Server URL"
++          description="The address of your Kokoro-FastAPI server, e.g. http://localhost:8880."
++          store={store}
++          provider="kokoro"
++          fieldName="kokoro_apiBase"
++          placeholder="http://localhost:8880"
++          validation={{
++            validate: (value: string) => /^https?:\/\/.+/.test(value),
++            errorMessage: "Enter a URL starting with http:// or https://.",
++          }}
++        />
++        <KokoroVoiceComponent store={store} />
++      </>
++    );
++  },
++);
++
++const KokoroVoiceComponent: React.FC<{
++  store: TTSPluginSettingsStore;
++}> = observer(({ store }) => {
++  const [voices, setVoices] = React.useState<string[]>([]);
++  const [error, setError] = React.useState<string | null>(null);
++  const apiBase = store.settings.kokoro_apiBase;
++
++  React.useEffect(() => {
++    let cancelled = false;
++    setError(null);
++    listKokoroVoices(apiBase)
++      .then((fetched) => {
++        if (!cancelled) setVoices(fetched);
++      })
++      .catch((err) => {
++        console.error("Failed to fetch Kokoro voices:", err);
++        if (!cancelled) {
++          setVoices([]);
++          setError("Failed to load voices. Please check the server URL.");
++        }
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, [apiBase]);
++
++  if (error) {
++    return <p style={{ color: "var(--text-error)" }}>{error}</p>;
++  }
++
++  const current = store.settings.kokoro_voice;
++  const options = (
++    voices.includes(current) || !current ? voices : [current, ...voices]
++  ).map((voice) => ({ label: voice, value: voice }));
++
++  return (
++    <OptionSelectSetting
++      name="Voice"
++      description="The Kokoro voice to use. The prefix shows the language and gender, e.g. af = American female, bm = British male."
++      store={store}
++      provider="kokoro"
++      fieldName="kokoro_voice"
++      options={options}
++    />
++  );
++});
+diff --git a/ui/components/settings/providers/provider-openai-like.test.tsx b/ui/components/settings/providers/provider-openai-like.test.tsx
+new file mode 100644
+index 0000000..c0a94d1
+--- /dev/null
++++ b/ui/components/settings/providers/provider-openai-like.test.tsx
+@@ -0,0 +1,226 @@
++import { describe, expect, it } from "vitest";
++import { pluginSettingsStore, type TTSPluginSettings } from "open-tts";
++import { loadOpenAICompatProfile, profileUpdate } from "./provider-openai-like";
++
++const work = {
++  id: "work",
++  name: "Work",
++  apiKey: "",
++  secretName: "work-key",
++  apiBase: "https://work.example",
++  ttsModel: "tts",
++  ttsVoice: "voice",
++  responseFormat: "mp3" as const,
++  generationSpeed: 1,
++};
++const local = {
++  ...work,
++  id: "local",
++  secretName: undefined,
++  apiBase: "http://localhost:8880",
++};
++
++async function setup(
++  data: Partial<TTSPluginSettings>,
++  keychain = true,
++  setSecret?: () => never,
++  secrets = new Map([["work-key", "sk-work"]]),
++) {
++  const saves: TTSPluginSettings[] = [];
++  const store = await pluginSettingsStore(
++    () => Promise.resolve({ version: 2, ...data }),
++    (saved) => {
++      saves.push(JSON.parse(JSON.stringify(saved)));
++      return Promise.resolve();
++    },
++    keychain
++      ? {
++          secrets: {
++            getSecret: (id) => secrets.get(id) ?? null,
++            setSecret:
++              setSecret ?? ((id, value) => void secrets.set(id, value)),
++            listSecrets: () => [...secrets.keys()],
++          },
++        }
++      : undefined,
++  );
++  return { store, saves, secrets };
++}
++
++describe("OpenAI-compatible profile keys", () => {
++  it("never saves one profile's key next to another profile's server", async () => {
++    const { store, saves } = await setup({
++      openaicompat_profiles: [work, local],
++    });
++
++    await loadOpenAICompatProfile(store, local);
++    await loadOpenAICompatProfile(store, work);
++    expect(store.settings.openaicompat_apiKey).toBe("sk-work");
++    await loadOpenAICompatProfile(store, local);
++    store.refreshSecrets();
++    expect(store.settings.openaicompat_apiKey).toBe("");
++
++    expect(
++      saves.map((s) => [
++        s.openaicompat_apiBase,
++        s.secretNames.openaicompat_apiKey,
++      ]),
++    ).toEqual([
++      [local.apiBase, undefined],
++      [work.apiBase, "work-key"],
++      [local.apiBase, undefined],
++    ]);
++  });
++
++  it.each([true, false])(
++    "drops another profile's key left over from an earlier build (keychain: %s)",
++    async (keychain) => {
++      const { store, saves } = await setup(
++        {
++          openaicompat_profiles: [work, local],
++          openaicompat_activeProfileId: "local",
++          openaicompat_apiBase: local.apiBase,
++          secretNames: { openaicompat_apiKey: "work-key" },
++        },
++        keychain,
++      );
++
++      expect(store.settings.openaicompat_apiKey).toBe("");
++      expect(saves.at(-1)?.secretNames).toEqual({});
++    },
++  );
++
++  it("keeps a profile's own key when it's the one loaded", async () => {
++    const { store } = await setup({
++      openaicompat_profiles: [work, local],
++      openaicompat_activeProfileId: "work",
++      openaicompat_apiBase: work.apiBase,
++      secretNames: { openaicompat_apiKey: "work-key" },
++    });
++
++    expect(store.settings.openaicompat_apiKey).toBe("sk-work");
++  });
++
++  it("moves plaintext profile keys into the keychain", async () => {
++    const { store, saves, secrets } = await setup({
++      openaicompat_profiles: [{ ...local, apiKey: "sk-plain" }],
++    });
++
++    await loadOpenAICompatProfile(
++      store,
++      store.settings.openaicompat_profiles[0],
++    );
++
++    expect(store.settings.openaicompat_apiKey).toBe("sk-plain");
++    expect([...secrets.values()]).toContain("sk-plain");
++    expect(JSON.stringify(saves)).not.toContain("sk-plain");
++  });
++
++  it("doesn't store a key under a name another profile is waiting for", async () => {
++    const synced = { ...work, secretName: "aloud-openaicompat-api-key" };
++    const { store } = await setup(
++      { openaicompat_profiles: [synced, { ...local, apiKey: "sk-private" }] },
++      true,
++      undefined,
++      new Map(),
++    );
++
++    await loadOpenAICompatProfile(store, synced);
++
++    expect(store.settings.openaicompat_apiKey).toBe("");
++    expect(store.missingSecrets).toHaveLength(1);
++  });
++
++  it("doesn't restore the active profile's key once its server was edited", async () => {
++    const other = { ...local, secretName: "other-key" };
++    const { store } = await setup({
++      openaicompat_profiles: [work, other],
++      openaicompat_activeProfileId: "local",
++      openaicompat_apiBase: "http://localhost:1234",
++      secretNames: { openaicompat_apiKey: "work-key" },
++    });
++
++    expect(store.settings.secretNames).toEqual({});
++    expect(store.settings.openaicompat_apiKey).toBe("");
++  });
++
++  it("saves a key typed while the keychain is unavailable in place of the old secret", async () => {
++    const { store } = await setup({ openaicompat_profiles: [work] }, false);
++    await loadOpenAICompatProfile(store, work);
++    await store.updateModelSpecificSettings("openaicompat", {
++      openaicompat_apiKey: "sk-new",
++      openaicompat_apiBase: "https://new.example",
++    });
++
++    const update = profileUpdate(store, "work", "Work");
++
++    expect(update.profile).toMatchObject({
++      apiKey: "sk-new",
++      secretName: undefined,
++    });
++    expect(update.secretNames).toEqual({});
++  });
++
++  it("doesn't save on load when the keychain refuses a profile's key", async () => {
++    const { store, saves } = await setup(
++      {
++        openaicompat_profiles: [{ ...local, apiKey: "sk-plain" }],
++        openaicompat_apiKey: "sk-top",
++        secretNames: { openaicompat_apiKey: "gone" },
++      },
++      true,
++      () => {
++        throw new Error("locked");
++      },
++    );
++
++    expect(store.settings.openaicompat_profiles[0].apiKey).toBe("sk-plain");
++    expect(saves).toEqual([]);
++  });
++
++  it("loads settings whose profiles are null", async () => {
++    const { store } = await setup({
++      openaicompat_profiles: null as unknown as [],
++    });
++
++    expect(store.settings.openaicompat_profiles).toEqual([]);
++  });
++
++  it("doesn't give a new profile the old secret while the keychain is unavailable", async () => {
++    const { store } = await setup({ openaicompat_profiles: [work] }, false);
++    await loadOpenAICompatProfile(store, work);
++
++    expect(profileUpdate(store, "new", "New").profile.secretName).toBe(
++      undefined,
++    );
++  });
++
++  it("keeps a typed key out of another profile's missing secret", async () => {
++    const { store, secrets } = await setup(
++      {
++        openaicompat_profiles: [work],
++        openaicompat_apiBase: "https://typed.example",
++        openaicompat_apiKey: "sk-typed",
++        secretNames: { openaicompat_apiKey: "work-key" },
++      },
++      true,
++      undefined,
++      new Map(),
++    );
++
++    expect(store.settings.openaicompat_apiKey).toBe("sk-typed");
++    expect(secrets.get("work-key")).toBeUndefined();
++  });
++
++  it("moves a profile's key under a name other devices don't already use", async () => {
++    const { store } = await setup(
++      { openaicompat_profiles: [{ ...local, apiKey: "sk-plain" }] },
++      true,
++      undefined,
++      new Map(),
++    );
++
++    const name = store.settings.openaicompat_profiles[0].secretName;
++    expect(name).toMatch(/^aloud-openaicompat-api-key-[a-z0-9]+$/);
++  });
++});
+diff --git a/ui/components/settings/providers/provider-openai-like.tsx b/ui/components/settings/providers/provider-openai-like.tsx
+index 90dba86..c1ea073 100644
+--- a/ui/components/settings/providers/provider-openai-like.tsx
++++ b/ui/components/settings/providers/provider-openai-like.tsx
+@@ -15,10 +15,259 @@ const AUDIO_FORMAT_OPTIONS = [
+   { label: "PCM", value: "pcm" },
+ ] as const;
+ 
++type OpenAICompatProfile =
++  TTSPluginSettingsStore["settings"]["openaicompat_profiles"][number];
++
++function createProfileId() {
++  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
++    return crypto.randomUUID();
++  }
++
++  return `openaicompat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
++}
++
++function getCurrentOpenAICompatProfile(
++  store: TTSPluginSettingsStore,
++  id: string,
++  name: string,
++): OpenAICompatProfile {
++  // Without a keychain the key behind a name is unknown, so it isn't reused
++  const secretName = store.usesSecretStore
++    ? store.settings.secretNames.openaicompat_apiKey
++    : undefined;
++  return {
++    id,
++    name,
++    // a key kept in the secret store is saved by name, never copied into the profile
++    apiKey: secretName ? "" : store.settings.openaicompat_apiKey,
++    secretName,
++    apiBase: store.settings.openaicompat_apiBase,
++    ttsModel: store.settings.openaicompat_ttsModel,
++    ttsVoice: store.settings.openaicompat_ttsVoice,
++    responseFormat: store.settings.openaicompat_responseFormat,
++    generationSpeed: store.settings.openaicompat_generationSpeed,
++  };
++}
++
++/** The current settings as a profile, and the secret names to save along with it */
++export function profileUpdate(
++  store: TTSPluginSettingsStore,
++  id: string,
++  name: string,
++): {
++  profile: OpenAICompatProfile;
++  secretNames: TTSPluginSettingsStore["settings"]["secretNames"];
++} {
++  const profile = getCurrentOpenAICompatProfile(store, id, name);
++  return { profile, secretNames: secretNamesFor(store, profile) };
++}
++
++/** Names the profile's own secret, or none, so another profile's is never kept */
++function secretNamesFor(
++  store: TTSPluginSettingsStore,
++  profile: OpenAICompatProfile,
++): TTSPluginSettingsStore["settings"]["secretNames"] {
++  const secretNames = { ...store.settings.secretNames };
++  if (profile.secretName) {
++    secretNames.openaicompat_apiKey = profile.secretName;
++  } else {
++    delete secretNames.openaicompat_apiKey;
++  }
++  return secretNames;
++}
++
++export async function loadOpenAICompatProfile(
++  store: TTSPluginSettingsStore,
++  profile: OpenAICompatProfile,
++) {
++  // One save, so a key is never stored next to another profile's server
++  await store.updateModelSpecificSettings("openaicompat", {
++    openaicompat_activeProfileId: profile.id,
++    secretNames: secretNamesFor(store, profile),
++    openaicompat_apiKey: profile.secretName ? "" : profile.apiKey,
++    openaicompat_apiBase: profile.apiBase,
++    openaicompat_ttsModel: profile.ttsModel,
++    openaicompat_ttsVoice: profile.ttsVoice,
++    openaicompat_responseFormat: profile.responseFormat,
++    openaicompat_generationSpeed: profile.generationSpeed,
++  });
++  store.refreshSecrets();
++}
++
++const OpenAICompatibleProfilesComponent: React.FC<{
++  store: TTSPluginSettingsStore;
++}> = observer(({ store }) => {
++  const profiles = store.settings.openaicompat_profiles ?? [];
++  const activeProfile = profiles.find(
++    (profile) => profile.id === store.settings.openaicompat_activeProfileId,
++  );
++
++  const [profileName, setProfileName] = React.useState(
++    activeProfile?.name ?? "",
++  );
++
++  React.useEffect(() => {
++    setProfileName(activeProfile?.name ?? "");
++  }, [activeProfile?.id, activeProfile?.name]);
++
++  async function saveProfile() {
++    const name = profileName.trim() || activeProfile?.name || "Default";
++    const id = activeProfile?.id ?? createProfileId();
++    const { profile: updatedProfile, secretNames } = profileUpdate(
++      store,
++      id,
++      name,
++    );
++
++    const nextProfiles = activeProfile
++      ? profiles.map((profile) =>
++          profile.id === activeProfile.id ? updatedProfile : profile,
++        )
++      : [...profiles, updatedProfile];
++
++    await store.updateModelSpecificSettings("openaicompat", {
++      openaicompat_activeProfileId: id,
++      openaicompat_profiles: nextProfiles,
++      secretNames,
++    });
++  }
++
++  async function saveAsNewProfile() {
++    const name = profileName.trim() || "New profile";
++    const id = createProfileId();
++    const { profile: newProfile, secretNames } = profileUpdate(store, id, name);
++
++    await store.updateModelSpecificSettings("openaicompat", {
++      openaicompat_activeProfileId: id,
++      openaicompat_profiles: [...profiles, newProfile],
++      secretNames,
++    });
++  }
++
++  async function deleteProfile() {
++    if (!activeProfile) {
++      return;
++    }
++
++    const nextProfiles = profiles.filter(
++      (profile) => profile.id !== activeProfile.id,
++    );
++
++    await store.updateModelSpecificSettings("openaicompat", {
++      openaicompat_activeProfileId: "",
++      openaicompat_profiles: nextProfiles,
++    });
++
++    setProfileName("");
++  }
++
++  return (
++    <>
++      <div className="setting-item">
++        <div className="setting-item-info">
++          <div className="setting-item-name">Profile</div>
++          <div className="setting-item-description">
++            Save and switch between multiple OpenAI-compatible API
++            configurations.
++          </div>
++        </div>
++        <div className="setting-item-control">
++          <select
++            className="dropdown"
++            value={store.settings.openaicompat_activeProfileId}
++            onChange={async (event) => {
++              const profile = profiles.find(
++                (item) => item.id === event.target.value,
++              );
++
++              if (profile) {
++                await loadOpenAICompatProfile(store, profile);
++              } else {
++                await store.updateModelSpecificSettings("openaicompat", {
++                  openaicompat_activeProfileId: "",
++                });
++              }
++            }}
++          >
++            <option value="">No profile selected</option>
++            {profiles.map((profile) => (
++              <option key={profile.id} value={profile.id}>
++                {profile.name}
++              </option>
++            ))}
++          </select>
++        </div>
++      </div>
++
++      <div className="setting-item">
++        <div className="setting-item-info">
++          <div className="setting-item-name">Save Profile</div>
++          <div className="setting-item-description">
++            Optional. Create a saved profile only if you want to switch between
++            multiple OpenAI-compatible APIs.
++          </div>
++        </div>
++        <div className="setting-item-control">
++          <div
++            style={{
++              display: "flex",
++              flexDirection: "column",
++              gap: "8px",
++              alignItems: "stretch",
++              width: "100%",
++            }}
++          >
++            <input
++              type="text"
++              value={profileName}
++              placeholder="Example: Openrouter Kok"
++              onChange={(event) => setProfileName(event.target.value)}
++            />
++
++            <div
++              style={{
++                display: "flex",
++                gap: "8px",
++                flexWrap: "nowrap",
++                alignItems: "center",
++              }}
++            >
++              <button
++                type="button"
++                onClick={saveProfile}
++                style={{ whiteSpace: "nowrap" }}
++              >
++                Save
++              </button>
++              <button
++                type="button"
++                onClick={saveAsNewProfile}
++                style={{ whiteSpace: "nowrap" }}
++              >
++                Save as new
++              </button>
++              <button
++                type="button"
++                onClick={deleteProfile}
++                disabled={!activeProfile}
++                style={{ whiteSpace: "nowrap" }}
++              >
++                Delete
++              </button>
++            </div>
++          </div>
++        </div>
++      </div>
++    </>
++  );
++});
++
+ export const OpenAICompatibleSettings = observer(
+   ({ store }: { store: TTSPluginSettingsStore }) => {
+     return (
+       <>
++        <OpenAICompatibleProfilesComponent store={store} />
++
+         <ApiKeyComponent
+           store={store}
+           provider="openaicompat"
+diff --git a/ui/index.ts b/ui/index.ts
+index ba8ad16..7f9f77a 100644
+--- a/ui/index.ts
++++ b/ui/index.ts
+@@ -1,5 +1,8 @@
+ export * from "./codemirror/TTSCodeMirrorCore";
+ export * from "./codemirror/TTSLoadingExtension";
++export * from "./codemirror/TTSWordHighlight";
++export * from "./rendered/EmbedHighlight";
++export * from "./rendered/RenderedHighlighter";
+ export * from "./components/AudioVisualizer";
+ export * from "./components/DownloadProgress";
+ export * from "./components/IconButton";
+@@ -7,3 +10,4 @@ export * from "./components/PlayerView";
+ export * from "./components/ToolbarOverflowMenu";
+ export * from "./components/TTSSettingsTabComponent";
+ export * from "./util/TooltipContext";
++export * from "./util/SecretPickerContext";
+diff --git a/ui/rendered/EmbedHighlight.ts b/ui/rendered/EmbedHighlight.ts
+new file mode 100644
+index 0000000..4ca4b39
+--- /dev/null
++++ b/ui/rendered/EmbedHighlight.ts
+@@ -0,0 +1,103 @@
++import { Extension } from "@codemirror/state";
++import { EditorView, PluginValue, ViewPlugin } from "@codemirror/view";
++import {
++  AudioSink,
++  AudioStore,
++  AudioTextChunk,
++  TTSPluginSettings,
++} from "open-tts";
++import { highlightPainterFor } from "./highlightRegistry";
++import { RenderedHighlighter } from "./RenderedHighlighter";
++
++const IDLE_POLL_MILLIS = 250;
++
++/** The rendered embed widget in the editor that a chunk's text comes from */
++function findEmbedContent(
++  view: EditorView,
++  chunk: AudioTextChunk,
++): Element | null {
++  const embeds = view.contentDOM.querySelectorAll(".internal-embed");
++  for (const embed of Array.from(embeds)) {
++    // nested embeds are found inside their outermost embed
++    if (embed.parentElement?.closest(".internal-embed")) {
++      continue;
++    }
++    let position: number;
++    try {
++      position = view.posAtDOM(embed);
++    } catch {
++      continue;
++    }
++    if (position >= chunk.start && position < chunk.end) {
++      return embed.querySelector(".markdown-embed-content") ?? embed;
++    }
++  }
++  return null;
++}
++
++/** Whether the text being read is in an embed whose highlighter scrolls to it */
++export function isEmbedScrolledByHighlighter(
++  view: EditorView,
++  player: AudioStore,
++): boolean {
++  const chunk = player.activeText?.currentChunk;
++  if (!chunk?.embedded || chunk.timelineStartSeconds == null) {
++    return false;
++  }
++  const content = findEmbedContent(view, chunk);
++  return !!content && !!highlightPainterFor(content);
++}
++
++/**
++ * Highlights the sentence and word being read from an ![[embed]] inside the
++ * embed's rendered content, which editor decorations can't reach.
++ */
++export function createEmbedHighlightExtension(
++  player: AudioStore,
++  sink: AudioSink,
++  settings: TTSPluginSettings,
++  getActiveEditor: () => EditorView | undefined,
++): Extension {
++  return ViewPlugin.define((view): PluginValue => {
++    const highlighter = new RenderedHighlighter(
++      player,
++      sink,
++      settings,
++      (chunk) =>
++        // a hidden editor (e.g. behind Reading View) has no visible embeds to mark
++        chunk.embedded &&
++        getActiveEditor() === view &&
++        view.dom.isConnected &&
++        view.dom.offsetParent !== null
++          ? findEmbedContent(view, chunk)
++          : null,
++    );
++    // timers run on the editor's own window, which may be a pop-out
++    const win = view.dom.ownerDocument.defaultView ?? window;
++    let frame: number | undefined;
++    let timer: number | undefined;
++    let destroyed = false;
++    const tick = () => {
++      frame = undefined;
++      timer = undefined;
++      if (destroyed) {
++        return;
++      }
++      highlighter.update();
++      if (sink.isPlaying) {
++        frame = win.requestAnimationFrame(tick);
++      } else {
++        timer = win.setTimeout(tick, IDLE_POLL_MILLIS);
++      }
++    };
++    timer = win.setTimeout(tick, 0);
++    return {
++      destroy() {
++        destroyed = true;
++        if (frame !== undefined) win.cancelAnimationFrame(frame);
++        if (timer !== undefined) win.clearTimeout(timer);
++        highlighter.clear();
++      },
++    };
++  });
++}
+diff --git a/ui/rendered/RenderedHighlighter.ts b/ui/rendered/RenderedHighlighter.ts
+new file mode 100644
+index 0000000..bb75896
+--- /dev/null
++++ b/ui/rendered/RenderedHighlighter.ts
+@@ -0,0 +1,156 @@
++import {
++  AudioSink,
++  AudioStore,
++  AudioTextChunk,
++  TTSPluginSettings,
++  WordTiming,
++  estimateWordTimings,
++  findWordIndexAt,
++} from "open-tts";
++import { findTextRange } from "./findTextRange";
++import { findWordRanges } from "./findWordRanges";
++import { HighlightPainter, highlightPainterFor } from "./highlightRegistry";
++import { scrollRangeIntoView } from "./scrollRangeIntoView";
++
++/** CSS Highlight API registry names, styled with ::highlight() in styles.css */
++export const SENTENCE_HIGHLIGHT = "tts-rendered-sentence";
++export const WORD_HIGHLIGHT = "tts-rendered-word";
++
++/** Returns the rendered element showing a chunk's text, or null when there is none */
++export type RenderedRootFinder = (chunk: AudioTextChunk) => Element | null;
++
++interface ChunkMatch {
++  chunk: AudioTextChunk;
++  root: Element;
++  sentence: Range;
++  /** whether the sentence was found, or the whole root stands in for it */
++  matched: boolean;
++  timings: WordTiming[];
++  words: (Range | null)[];
++}
++
++function wholeRoot(root: Element): Range {
++  const range = root.ownerDocument.createRange();
++  range.selectNodeContents(root);
++  return range;
++}
++
++/**
++ * Highlights the sentence and word being spoken in rendered markdown (embeds in
++ * Live Preview, or Reading View), where editor decorations can't reach. A host
++ * supplies how to find the rendered element for a chunk and calls `update()`
++ * each frame while playing.
++ */
++export class RenderedHighlighter {
++  private match: ChunkMatch | null = null;
++  private previous: { root: Element; sentence: Range } | null = null;
++  /** paints in the window showing the current root; null when nothing is painted */
++  private painter: HighlightPainter | null = null;
++
++  constructor(
++    private player: AudioStore,
++    private sink: AudioSink,
++    private settings: TTSPluginSettings,
++    private findRoot: RenderedRootFinder,
++  ) {}
++
++  update(): void {
++    const chunk = this.player.activeText?.currentChunk;
++    const root = chunk ? this.findRoot(chunk) : null;
++    const painter = root ? highlightPainterFor(root) : null;
++    if (!chunk || !root || !painter || chunk.timelineStartSeconds == null) {
++      this.clear();
++      return;
++    }
++    if (this.painter && this.painter.window !== painter.window) {
++      // the text moved to another window (e.g. a pop-out): unpaint the old one
++      this.clear();
++    }
++    this.painter = painter;
++    if (this.match?.chunk !== chunk || this.match.root !== root) {
++      this.match = this.matchChunk(chunk, root);
++      this.paintSentence();
++    }
++    this.paintWord();
++  }
++
++  clear(): void {
++    this.match = null;
++    this.painter?.delete(SENTENCE_HIGHLIGHT);
++    this.painter?.delete(WORD_HIGHLIGHT);
++    this.painter = null;
++  }
++
++  private matchChunk(chunk: AudioTextChunk, root: Element): ChunkMatch {
++    const after = this.previous?.root === root ? this.previous.sentence : null;
++    const sentence =
++      findTextRange(root, chunk.text, { after }) ??
++      findTextRange(root, chunk.text);
++    if (sentence) {
++      this.previous = { root, sentence };
++    }
++    const match: ChunkMatch = {
++      chunk,
++      root,
++      sentence: sentence ?? wholeRoot(root),
++      matched: !!sentence,
++      timings: [],
++      words: [],
++    };
++    this.matchWords(match);
++    return match;
++  }
++
++  /** Times and locates the chunk's words inside its matched sentence */
++  private matchWords(match: ChunkMatch): void {
++    const { chunk } = match;
++    match.timings =
++      chunk.audio?.wordTimings ??
++      (chunk.duration ? estimateWordTimings(chunk.text, chunk.duration) : []);
++    match.words = match.matched
++      ? findWordRanges(
++          match.sentence,
++          match.timings.map((timing) => timing.word),
++        )
++      : [];
++  }
++
++  private paintSentence(): void {
++    const match = this.match!;
++    const painter = this.painter!;
++    painter.set(SENTENCE_HIGHLIGHT, match.sentence);
++    painter.delete(WORD_HIGHLIGHT);
++    if (!this.player.autoScrollEnabled) {
++      return;
++    }
++    if (!match.matched) {
++      // where the sentence is isn't known, so move no more than needed
++      this.player.markProgrammaticScroll();
++      match.root.scrollIntoView({ block: "nearest" });
++    } else if (scrollRangeIntoView(match.sentence)) {
++      // an editor turns autoscroll off when someone else scrolls it
++      this.player.markProgrammaticScroll();
++    }
++  }
++
++  private paintWord(): void {
++    const match = this.match!;
++    const painter = this.painter!;
++    if (!this.settings.highlightWords || !match.matched) {
++      painter.delete(WORD_HIGHLIGHT);
++      return;
++    }
++    // Timings can arrive after the sentence was matched (estimates need the duration)
++    if (!match.timings.length && match.chunk.duration) {
++      this.matchWords(match);
++    }
++    const time = this.sink.currentTime - match.chunk.timelineStartSeconds!;
++    const index = findWordIndexAt(match.timings, time);
++    const word = index >= 0 ? match.words[index] : null;
++    if (word) {
++      painter.set(WORD_HIGHLIGHT, word);
++    } else {
++      painter.delete(WORD_HIGHLIGHT);
++    }
++  }
++}
+diff --git a/ui/rendered/findTextRange.test.ts b/ui/rendered/findTextRange.test.ts
+new file mode 100644
+index 0000000..48cafe9
+--- /dev/null
++++ b/ui/rendered/findTextRange.test.ts
+@@ -0,0 +1,53 @@
++import { describe, it, expect } from "vitest";
++import { findTextRange } from "./findTextRange";
++
++function render(html: string): HTMLElement {
++  const root = document.createElement("div");
++  root.innerHTML = html;
++  return root;
++}
++
++describe("findTextRange", () => {
++  it("finds a sentence split across inline formatting", () => {
++    const root = render(
++      "<p>Read the <a>linked note</a> and <b>this</b> too.</p>",
++    );
++    const range = findTextRange(root, "Read the linked note and this too.");
++    expect(range?.toString()).toEqual("Read the linked note and this too.");
++  });
++
++  it("matches spoken text across block elements with no space between them", () => {
++    const root = render(
++      "<h1>First Section</h1><p>This is the first section.</p>",
++    );
++    const range = findTextRange(
++      root,
++      "First Section\n\nThis is the first section.",
++    );
++    expect(range?.startContainer.parentElement?.tagName).toEqual("H1");
++    expect(range?.endContainer.parentElement?.tagName).toEqual("P");
++    expect(range?.toString()).toEqual(
++      "First SectionThis is the first section.",
++    );
++  });
++
++  it("skips embed titles and the properties panel", () => {
++    const root = render(
++      '<div class="embed-title">First Section</div>' +
++        '<div class="metadata-container">Properties Add property</div>' +
++        "<h1>First Section</h1><p>Body.</p>",
++    );
++    const heading = findTextRange(root, "First Section");
++    expect(heading?.startContainer.parentElement?.tagName).toEqual("H1");
++    expect(findTextRange(root, "Add property")).toBeNull();
++  });
++
++  it("finds a repeated sentence after an earlier match", () => {
++    const root = render("<p>Say it again.</p><p>Say it again.</p>");
++    const first = findTextRange(root, "Say it again.")!;
++    const second = findTextRange(root, "Say it again.", { after: first });
++    expect(second?.startContainer).toBe(
++      root.querySelectorAll("p")[1].firstChild,
++    );
++  });
++});
+diff --git a/ui/rendered/findTextRange.ts b/ui/rendered/findTextRange.ts
+new file mode 100644
+index 0000000..f25b848
+--- /dev/null
++++ b/ui/rendered/findTextRange.ts
+@@ -0,0 +1,94 @@
++/**
++ * Rendered parts of a note that aren't its text: embed titles and links, the
++ * properties panel, and buttons such as copy-code or fold toggles.
++ */
++const NOT_NOTE_TEXT =
++  ".embed-title, .markdown-embed-link, .metadata-container, .frontmatter-container, button, .copy-code-button, .collapse-indicator";
++
++/** A character of rendered text and where it sits in the DOM */
++export interface CharPosition {
++  node: Text;
++  offset: number;
++}
++
++/**
++ * The root's note text, keeping only the characters `keep` maps to a non-empty
++ * string, plus each kept character's DOM position. Callers drop whitespace
++ * because rendered HTML and the spoken text break lines differently (block
++ * elements have no space between them). With `within`, only characters inside
++ * that range are indexed.
++ */
++export function indexText(
++  root: Node,
++  keep: (char: string) => string,
++  within?: Range,
++): { text: string; positions: CharPosition[] } {
++  const document = root.ownerDocument ?? (root as Document);
++  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
++    acceptNode: (node) =>
++      node.parentElement?.closest(NOT_NOTE_TEXT)
++        ? NodeFilter.FILTER_REJECT
++        : NodeFilter.FILTER_ACCEPT,
++  });
++  let text = "";
++  const positions: CharPosition[] = [];
++  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
++    const value = (node as Text).data;
++    for (let offset = 0; offset < value.length; offset++) {
++      if (within && within.comparePoint(node, offset) !== 0) {
++        continue;
++      }
++      const kept = keep(value[offset]);
++      for (const char of kept) {
++        text += char;
++        positions.push({ node: node as Text, offset });
++      }
++    }
++  }
++  return { text, positions };
++}
++
++const withoutWhitespace = (char: string): string =>
++  /\s/.test(char) ? "" : char;
++
++/** A range from the first to the last of the given character positions */
++export function rangeBetween(first: CharPosition, last: CharPosition): Range {
++  const range = first.node.ownerDocument.createRange();
++  range.setStart(first.node, first.offset);
++  range.setEnd(last.node, last.offset + 1);
++  return range;
++}
++
++export interface FindTextRangeOptions {
++  /** Only match text that starts after this range, e.g. the previous sentence */
++  after?: Range | null;
++}
++
++/**
++ * Finds where `spoken` appears in the root's rendered text, ignoring
++ * whitespace. Returns null when it can't be found.
++ */
++export function findTextRange(
++  root: Element,
++  spoken: string,
++  { after }: FindTextRangeOptions = {},
++): Range | null {
++  const needle = spoken.replace(/\s+/g, "");
++  if (!needle) {
++    return null;
++  }
++  const { text, positions } = indexText(root, withoutWhitespace);
++  const startAt = after
++    ? positions.findIndex(
++        ({ node, offset }) => after.comparePoint(node, offset) > 0,
++      )
++    : 0;
++  if (startAt < 0) {
++    return null;
++  }
++  const index = text.indexOf(needle, startAt);
++  if (index < 0) {
++    return null;
++  }
++  return rangeBetween(positions[index], positions[index + needle.length - 1]);
++}
+diff --git a/ui/rendered/findWordRanges.test.ts b/ui/rendered/findWordRanges.test.ts
+new file mode 100644
+index 0000000..d5a9eaa
+--- /dev/null
++++ b/ui/rendered/findWordRanges.test.ts
+@@ -0,0 +1,45 @@
++import { describe, it, expect } from "vitest";
++import { findTextRange } from "./findTextRange";
++import { findWordRanges } from "./findWordRanges";
++
++function sentenceIn(html: string, spoken: string): Range {
++  const root = document.createElement("div");
++  root.innerHTML = html;
++  return findTextRange(root, spoken)!;
++}
++
++describe("findWordRanges", () => {
++  it("returns one range per spoken word, across inline formatting", () => {
++    const sentence = sentenceIn(
++      "<p>Read the <a>linked note</a> today.</p>",
++      "Read the linked note today.",
++    );
++    const ranges = findWordRanges(sentence, [
++      "Read",
++      "the",
++      "linked",
++      "note",
++      "today",
++    ]);
++    expect(ranges.map((range) => range?.toString())).toEqual([
++      "Read",
++      "the",
++      "linked",
++      "note",
++      "today",
++    ]);
++  });
++
++  it("skips a word it can't find and keeps matching the rest", () => {
++    const sentence = sentenceIn(
++      "<p>Chapter 1 begins.</p>",
++      "Chapter 1 begins.",
++    );
++    const ranges = findWordRanges(sentence, ["Chapter", "one", "begins"]);
++    expect(ranges.map((range) => range?.toString() ?? null)).toEqual([
++      "Chapter",
++      null,
++      "begins",
++    ]);
++  });
++});
+diff --git a/ui/rendered/findWordRanges.ts b/ui/rendered/findWordRanges.ts
+new file mode 100644
+index 0000000..193ce68
+--- /dev/null
++++ b/ui/rendered/findWordRanges.ts
+@@ -0,0 +1,32 @@
++import { indexText, rangeBetween } from "./findTextRange";
++
++/** Lowercased letters and digits only, so punctuation and case don't block a match */
++const wordChars = (char: string): string =>
++  /[\p{L}\p{N}]/u.test(char) ? char.toLowerCase() : "";
++
++/**
++ * Finds each spoken word, in order, inside a sentence's rendered range. A word
++ * that can't be found (for example a number the provider spoke as words) gets
++ * null, and matching carries on from the previous match.
++ */
++export function findWordRanges(
++  sentence: Range,
++  words: string[],
++): (Range | null)[] {
++  // A tree walker never yields its own root, so walk from the parent when the
++  // sentence sits inside a single text node.
++  const ancestor = sentence.commonAncestorContainer;
++  const root =
++    ancestor.nodeType === Node.TEXT_NODE ? ancestor.parentNode! : ancestor;
++  const { text, positions } = indexText(root, wordChars, sentence);
++  let cursor = 0;
++  return words.map((word) => {
++    const needle = [...word].map(wordChars).join("");
++    const index = needle ? text.indexOf(needle, cursor) : -1;
++    if (index < 0) {
++      return null;
++    }
++    cursor = index + needle.length;
++    return rangeBetween(positions[index], positions[cursor - 1]);
++  });
++}
+diff --git a/ui/rendered/highlightRegistry.ts b/ui/rendered/highlightRegistry.ts
+new file mode 100644
+index 0000000..6f8e2c6
+--- /dev/null
++++ b/ui/rendered/highlightRegistry.ts
+@@ -0,0 +1,46 @@
++// The CSS Custom Highlight API isn't in this TypeScript version's DOM types, so
++// this wraps the two parts used here.
++
++interface HighlightRegistry {
++  set(name: string, highlight: unknown): unknown;
++  delete(name: string): boolean;
++}
++
++type HighlightConstructor = new (...ranges: Range[]) => unknown;
++
++interface WindowWithHighlights {
++  CSS?: { highlights?: HighlightRegistry };
++  Highlight?: HighlightConstructor;
++}
++
++/** Paints named highlights in one window's registry */
++export interface HighlightPainter {
++  /** the window whose registry this paints in */
++  readonly window: Window;
++  /** Paints `range` under `name`, replacing whatever that name painted before */
++  set(name: string, range: Range): void;
++  delete(name: string): void;
++}
++
++/**
++ * The highlight registry of the window showing `node`. Each window (including
++ * Obsidian's pop-out windows) has its own registry, and highlights only show
++ * in the registry of the window that owns the text. Returns null when that
++ * window can't paint highlights over arbitrary text ranges.
++ */
++export function highlightPainterFor(node: Node): HighlightPainter | null {
++  const document = node.ownerDocument ?? (node as Document);
++  const window = document.defaultView;
++  const { CSS, Highlight } = (window ?? {}) as WindowWithHighlights;
++  const registry = CSS?.highlights;
++  if (!window || !registry || typeof Highlight !== "function") {
++    return null;
++  }
++  return {
++    window,
++    set: (name, range) => registry.set(name, new Highlight(range)),
++    delete: (name) => {
++      registry.delete(name);
++    },
++  };
++}
+diff --git a/ui/rendered/scrollRangeIntoView.test.ts b/ui/rendered/scrollRangeIntoView.test.ts
+new file mode 100644
+index 0000000..07eb308
+--- /dev/null
++++ b/ui/rendered/scrollRangeIntoView.test.ts
+@@ -0,0 +1,100 @@
++import { afterEach, describe, expect, it } from "vitest";
++import { scrollRangeIntoView } from "./scrollRangeIntoView";
++
++/** Tabs and toolbars above the note */
++const HEADER = 100;
++
++interface Box {
++  /** position in the parent scroller's content, or on screen for the outermost */
++  top: number;
++  height: number;
++  scrollTop?: number;
++}
++
++/** jsdom has no layout, so each scroller gets its size and position from a Box */
++function addScroller(parent: Element, box: Box): HTMLElement {
++  const scroller = document.createElement("div");
++  scroller.style.overflowY = "auto";
++  parent.append(scroller);
++  Object.defineProperty(scroller, "clientHeight", { value: box.height });
++  Object.defineProperty(scroller, "scrollHeight", { value: 5000 });
++  scroller.scrollTop = box.scrollTop ?? 0;
++  scroller.scrollTo = ((options: ScrollToOptions) => {
++    scroller.scrollTop = Math.max(0, options.top ?? 0);
++  }) as typeof scroller.scrollTo;
++  scroller.getBoundingClientRect = () =>
++    new DOMRect(0, screenTop(parent, box.top), 400, box.height);
++  return scroller;
++}
++
++function screenTop(parent: Element, top: number): number {
++  return parent === document.body
++    ? top
++    : parent.getBoundingClientRect().top + top - parent.scrollTop;
++}
++
++function addSentence(scroller: Element, box: Box): Range {
++  const paragraph = document.createElement("p");
++  paragraph.textContent = "One sentence in a long paragraph.";
++  scroller.append(paragraph);
++  const range = document.createRange();
++  range.selectNodeContents(paragraph.firstChild!);
++  range.getBoundingClientRect = () =>
++    new DOMRect(0, screenTop(scroller, box.top), 400, box.height);
++  return range;
++}
++
++function setup(sentence: Box, scrollTop = 0) {
++  const pane = { top: HEADER, height: 600, scrollTop };
++  const scroller = addScroller(document.body, pane);
++  return { scroller, range: addSentence(scroller, sentence) };
++}
++
++const CENTERED = HEADER + 280;
++
++describe("scrollRangeIntoView", () => {
++  afterEach(() => document.body.replaceChildren());
++
++  it.each([
++    ["below the screen", 1300, 0],
++    ["at the bottom edge, where the status bar is", 560, 0],
++    ["above the screen", 500, 2000],
++  ])("centers a sentence that's %s", (_, top, scrollTop) => {
++    const { range } = setup({ top, height: 40 }, scrollTop);
++    expect(scrollRangeIntoView(range)).toBe(true);
++    expect(range.getBoundingClientRect().top).toEqual(CENTERED);
++  });
++
++  it("doesn't move a sentence that's comfortably visible", () => {
++    const { scroller, range } = setup({ top: 70, height: 40 });
++    expect(scrollRangeIntoView(range)).toBe(false);
++    expect(scroller.scrollTop).toEqual(0);
++  });
++
++  it("reports no scroll when the note can't scroll further", () => {
++    const { range } = setup({ top: 10, height: 40 });
++    expect(scrollRangeIntoView(range)).toBe(false);
++  });
++
++  it("doesn't scroll for hidden text, e.g. in a collapsed callout", () => {
++    const { scroller, range } = setup({ top: 0, height: 0 }, 2000);
++    range.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
++    expect(scrollRangeIntoView(range)).toBe(false);
++    expect(scroller.scrollTop).toEqual(2000);
++  });
++
++  it("shows the start of text taller than the screen", () => {
++    const { range } = setup({ top: 500, height: 900 });
++    scrollRangeIntoView(range);
++    expect(range.getBoundingClientRect().top).toEqual(HEADER + 64);
++  });
++
++  it("scrolls both an embed with its own scrollbar and the note around it", () => {
++    const note = addScroller(document.body, { top: HEADER, height: 600 });
++    const embed = addScroller(note, { top: 1000, height: 300 });
++    const range = addSentence(embed, { top: 1200, height: 40 });
++    scrollRangeIntoView(range);
++    expect(range.getBoundingClientRect().top).toEqual(CENTERED);
++    expect(embed.scrollTop).toEqual(1070);
++  });
++});
+diff --git a/ui/rendered/scrollRangeIntoView.ts b/ui/rendered/scrollRangeIntoView.ts
+new file mode 100644
+index 0000000..d1197d0
+--- /dev/null
++++ b/ui/rendered/scrollRangeIntoView.ts
+@@ -0,0 +1,69 @@
++/** Kept clear at the top and bottom, where e.g. the status bar covers text */
++const EDGE_MARGIN_PIXELS = 64;
++
++interface Span {
++  top: number;
++  bottom: number;
++}
++
++function isScroller(element: Element): boolean {
++  if (element.scrollHeight <= element.clientHeight) {
++    return false;
++  }
++  const overflow =
++    element.ownerDocument.defaultView?.getComputedStyle(element).overflowY;
++  return overflow === "auto" || overflow === "scroll";
++}
++
++/** The part of the screen where the scroller shows its content */
++function visibleArea(scroller: Element): Span {
++  const top = scroller.getBoundingClientRect().top + scroller.clientTop;
++  return { top, bottom: top + scroller.clientHeight };
++}
++
++/** Returns how far the text has to move up to be comfortably visible */
++function distanceToShow(text: Span, area: Span): number {
++  const areaHeight = area.bottom - area.top;
++  const margin = Math.min(EDGE_MARGIN_PIXELS, areaHeight / 4);
++  // only the start of text taller than the screen can be shown
++  const height = Math.min(text.bottom - text.top, areaHeight - 2 * margin);
++  const isVisible =
++    text.top >= area.top + margin && text.top + height <= area.bottom - margin;
++  return isVisible ? 0 : text.top - (area.top + (areaHeight - height) / 2);
++}
++
++/**
++ * Centers the range's text, unless it's already comfortably on screen. Unlike
++ * `Element.scrollIntoView`, this follows a sentence inside a long paragraph.
++ * Returns whether anything scrolled.
++ */
++export function scrollRangeIntoView(range: Range): boolean {
++  let text: Span = range.getBoundingClientRect();
++  if (text.bottom <= text.top) {
++    return false; // hidden, e.g. in a collapsed callout
++  }
++  let scrolled = false;
++  const start = range.startContainer;
++  let element =
++    start.nodeType === Node.ELEMENT_NODE
++      ? (start as Element)
++      : start.parentElement;
++  for (; element; element = element.parentElement) {
++    if (!isScroller(element)) {
++      continue;
++    }
++    const area = visibleArea(element);
++    const distance = distanceToShow(text, area);
++    if (distance) {
++      const before = element.scrollTop;
++      element.scrollTo({ top: before + distance, behavior: "instant" });
++      const moved = element.scrollTop - before;
++      scrolled ||= moved !== 0;
++      text = { top: text.top - moved, bottom: text.bottom - moved };
++    }
++    // an outer scroller can only show the part this one shows
++    const top = Math.min(Math.max(text.top, area.top), area.bottom);
++    text = { top, bottom: Math.max(top, Math.min(text.bottom, area.bottom)) };
++  }
++  return scrolled;
++}
+diff --git a/ui/util/SecretPickerContext.tsx b/ui/util/SecretPickerContext.tsx
+new file mode 100644
+index 0000000..5e7658e
+--- /dev/null
++++ b/ui/util/SecretPickerContext.tsx
+@@ -0,0 +1,21 @@
++import * as React from "react";
++
++export interface SecretPickerHandle {
++  update(value: string): void;
++  destroy(): void;
++}
++
++/**
++ * Mounts a host-provided secret picker (e.g. Obsidian's SecretComponent) into
++ * `container`, showing `value` and calling `onChange` with the chosen secret's
++ * name.
++ */
++export type SecretPickerRenderer = (
++  container: HTMLElement,
++  value: string,
++  onChange: (name: string | null) => void,
++) => SecretPickerHandle;
++
++/** Provided by hosts with a secret store; without it, keys are typed in directly */
++export const SecretPickerContext =
++  React.createContext<SecretPickerRenderer | null>(null);
