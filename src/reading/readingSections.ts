@@ -1,6 +1,7 @@
 import { MarkdownView } from "obsidian";
 import { AudioTextChunk } from "open-tts";
 import { locateInSource } from "./locateInSource";
+import { visibleTextOffset, visibleTop } from "./visibleText";
 
 /**
  * Reading View's rendered sections. Obsidian doesn't publish this structure,
@@ -17,6 +18,7 @@ interface PreviewInternals {
   containerEl: HTMLElement;
   renderer?: { sections?: PreviewSection[]; sizerEl?: HTMLElement };
   applyScroll?: (line: number) => void;
+  getScroll?: () => number;
 }
 
 type Section = Required<PreviewSection>;
@@ -83,15 +85,32 @@ export function findReadingRoot(
     : (preview(view).renderer?.sizerEl ?? first.el);
 }
 
-/** Source offset of the first note section that's at least partly on screen */
+/** Source offset of the first text that's at least partly on screen */
 export function firstVisibleOffset(view: MarkdownView): number {
-  const top = preview(view).containerEl.getBoundingClientRect().top;
-  const visible = noteSections(view).find(
-    (section) =>
-      section.el.isConnected &&
-      section.el.getBoundingClientRect().bottom > top + 1,
-  );
-  return visible?.start.offset ?? 0;
+  const { containerEl } = preview(view);
+  // the container also holds Aloud's own toolbar, above the note
+  const noteEl =
+    containerEl.querySelector(".markdown-preview-view") ?? containerEl;
+  const top = visibleTop(view.containerEl, noteEl);
+  const sections = noteSections(view);
+  for (const { el, start, end } of sections) {
+    const rect = el.getBoundingClientRect();
+    if (!el.isConnected || rect.bottom <= top + 1) {
+      continue;
+    }
+    if (rect.top >= top) {
+      return start.offset;
+    }
+    const source = view.data.slice(start.offset, end.offset);
+    const inSection = visibleTextOffset(el, top, source);
+    if (inSection !== null) {
+      return start.offset + inSection;
+    }
+  }
+  // nothing on screen has rendered yet, as right after a long jump
+  const line = preview(view).getScroll?.() ?? 0;
+  const next = sections.find((section) => section.end.line >= line);
+  return (next ?? sections[sections.length - 1])?.start.offset ?? 0;
 }
 
 /** The source span of the text selected in Reading View, if any */
