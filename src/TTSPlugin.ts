@@ -261,13 +261,13 @@ export default class TTSPlugin extends Plugin {
           return hasSettings;
         }
         const newValue = !this.player.autoScrollEnabled;
+        // Saved first, since scrolling to the current text checks the setting
+        void this.settings.updateSettings({ autoScrollPlayerView: newValue });
         if (newValue) {
           this.player.enableAutoScrollAndScrollToCurrent();
         } else {
           this.player.disableAutoScroll();
         }
-        // Persist the setting
-        void this.settings.updateSettings({ autoScrollPlayerView: newValue });
       },
     });
 

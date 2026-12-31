@@ -915,7 +915,7 @@ index fd1bc00..28658e1 100644
    destroy(): void;
  }
 diff --git a/src/player/AudioStore.test.ts b/src/player/AudioStore.test.ts
-index 7742e99..1e34a90 100644
+index 7742e99..cf63212 100644
 --- a/src/player/AudioStore.test.ts
 +++ b/src/player/AudioStore.test.ts
 @@ -38,6 +38,23 @@ describe("AudioStore", () => {
@@ -958,7 +958,84 @@ index 7742e99..1e34a90 100644
        });
        return active;
      }
-@@ -277,6 +296,85 @@ describe("AudioStore", () => {
+@@ -230,6 +249,76 @@ describe("AudioStore", () => {
+       expect(aat.position).toBe(2);
+     });
+ 
++    test("should add each chunk's audio once when a chunk finishes while another is decoding", async () => {
++      vi.useFakeTimers();
++      const sink = new FakeAudioSink({
++        decodeAudioData: async () => {
++          await new Promise((resolve) => setTimeout(resolve, 3000));
++          return { duration: 5 } as DecodedAudioData;
++        },
++      });
++      const aat = await createActiveTrack(
++        {
++          text: "First sentence. Second sentence. Third sentence.",
++          filename: "test.md",
++          minChunkLength: 1,
++        },
++        { audioSink: sink },
++      );
++      expect(aat.audio.chunks.length).toBe(3);
++
++      aat.play();
++      // The first chunk is decoded at 3s and ends at 8s, while the third decodes
++      await vi.advanceTimersByTimeAsync(7900);
++      expect(sink.audios.length).toBe(3);
++      sink.currentTime = 5;
++      await vi.advanceTimersByTimeAsync(4000);
++
++      expect(aat.position).toBe(1);
++      expect(sink.audios.length).toBe(3);
++    });
++
++    test("should not leave audio from an interrupted append in the reset buffer", async () => {
++      vi.useFakeTimers();
++      class SlowAppendSink extends FakeAudioSink {
++        async appendMedia(data: ArrayBuffer): Promise<void> {
++          await new Promise((resolve) => setTimeout(resolve, 1000));
++          await super.appendMedia(data);
++        }
++      }
++      const sink = new SlowAppendSink({
++        decodeAudioData: async () => ({ duration: 5 }) as DecodedAudioData,
++      });
++      const settings = mobx.observable({
++        ...DEFAULT_SETTINGS,
++        model: "before",
++      });
++      const tts = vi.mockObject(createTestModel());
++      tts.convertToOptions = vi.fn((x) => ({
++        model: (x as typeof settings).model,
++      }));
++      const lengths: Record<string, number> = { before: 1, after: 2 };
++      tts.call.mockImplementation(async (_text, options) => ({
++        data: new ArrayBuffer(lengths[options.model]),
++        format: "mp3",
++      }));
++      const aat = await createActiveTrack(
++        {
++          text: "First sentence. Second sentence. Third sentence.",
++          filename: "test.md",
++          minChunkLength: 1,
++        },
++        { audioSink: sink, textToSpeech: tts, ttsSettings: settings },
++      );
++
++      aat.play();
++      await vi.advanceTimersByTimeAsync(1500);
++      mobx.runInAction(() => (settings.model = "after"));
++      await vi.advanceTimersByTimeAsync(6000);
++
++      expect(sink.audios.map((x) => x.byteLength)).toEqual([2, 2, 2]);
++    });
++
+     test("should reset audio after current track finishes when text in next track is edited", async () => {
+       vi.useFakeTimers();
+       const duration = 5;
+@@ -277,6 +366,85 @@ describe("AudioStore", () => {
        expect(tts.call.mock.calls[3][0]).toMatch(/^New /);
      });
  
@@ -1045,7 +1122,7 @@ index 7742e99..1e34a90 100644
        const a = "First there was one. ";
        const b = "Then there was two.";
 diff --git a/src/player/AudioStore.ts b/src/player/AudioStore.ts
-index 9430a1c..609b2a8 100644
+index 9430a1c..604994f 100644
 --- a/src/player/AudioStore.ts
 +++ b/src/player/AudioStore.ts
 @@ -250,7 +250,11 @@ class AudioStoreImpl implements AudioStore {
@@ -1061,6 +1138,22 @@ index 9430a1c..609b2a8 100644
      this.activeText?.destroy();
      mobx.runInAction(
        () => (this.activeText = new ActiveAudioTextImpl(audio, this.system)),
+@@ -272,14 +276,8 @@ class AudioStoreImpl implements AudioStore {
+   });
+ 
+   enableAutoScrollAndScrollToCurrent = mobx.action((): void => {
++    // Highlighters watch this, and scroll to the current text when it turns on
+     this.autoScrollEnabled = true;
+-    // Trigger a scroll to current position by forcing a state update
+-    if (this.activeText) {
+-      // This will trigger the autoscroll logic in TTSCodeMirrorCore
+-      const currentPosition = this.activeText.position;
+-      this.activeText.position = -1; // Force change
+-      this.activeText.position = currentPosition; // Restore position
+-    }
+   });
+ 
+   markProgrammaticScroll = (): void => {
 diff --git a/src/player/AudioTextChunk.ts b/src/player/AudioTextChunk.ts
 index 8e8ae2e..0a37086 100644
 --- a/src/player/AudioTextChunk.ts
@@ -1160,7 +1253,7 @@ index 8e8ae2e..0a37086 100644
      this.duration = duration;
      this.timelineEpoch = timelineEpoch;
 diff --git a/src/player/ChunkPlayer.ts b/src/player/ChunkPlayer.ts
-index 0e1b2de..8ece6fe 100644
+index 0e1b2de..2e01a15 100644
 --- a/src/player/ChunkPlayer.ts
 +++ b/src/player/ChunkPlayer.ts
 @@ -1,6 +1,6 @@
@@ -1171,19 +1264,107 @@ index 0e1b2de..8ece6fe 100644
  import { AudioSystem } from "./AudioSystem";
  import { AudioTextChunk } from "./AudioTextChunk";
  import { ChunkLoader } from "./ChunkLoader";
-@@ -727,21 +727,25 @@ const loadCheckLoop = (
+@@ -8,6 +8,14 @@ import { CancellablePromise } from "./CancellablePromise";
+ import { AudioTextContext } from "../models/tts-model";
+ import { AudioData } from "../models/tts-model";
+ 
++/** The chunk being added to the audio sink. Can outlive the load loop that started it. */
++interface PendingAppend {
++  /** settles once the sink has the audio */
++  appended: Promise<unknown>;
++  /** settles once the chunk is also decoded and on the timeline */
++  finished: Promise<unknown>;
++}
++
+ /**
+  * Effectively the inner loop for the audio text.
+  *
+@@ -34,6 +42,7 @@ export class ChunkPlayer {
+   private cancelMonitorText: { cancel: () => void } | undefined = undefined;
+   private cancelSettingsChange: { cancel: () => void } | undefined = undefined;
+   private chunkLoader: ChunkLoader;
++  private pendingAppend: PendingAppend | undefined = undefined;
+ 
+   constructor({
+     activeAudioText,
+@@ -193,6 +202,13 @@ export class ChunkPlayer {
+             CHUNK_CONTEXT_SIZE,
+             (activeText, position, duration) =>
+               this._assignTimelineForChunk(activeText, position, duration),
++            {
++              pendingAppend: () => this.pendingAppend,
++              setPendingAppend: (append) => {
++                this.pendingAppend = append;
++              },
++              timelineEpoch: () => this.playbackTimelineEpoch,
++            },
+           )
+         : undefined;
+       this.cancelMonitorText = loopMonitorTextForChanges();
+@@ -298,11 +314,21 @@ export class ChunkPlayer {
+     }
+     this.isDestroyed = true;
+     this.chunkLoader.destroy();
+-    void this._clearAudio();
++    void this._clearAudioNow();
+     this._deactivate();
+   }
+ 
+   async _clearAudio() {
++    // An append can't be cancelled, and would land in the cleared buffer
++    await this.pendingAppend?.appended;
++    if (this.isDestroyed) {
++      return; // the sink may already be playing something else
++    }
++    await this._clearAudioNow();
++  }
++
++  private async _clearAudioNow() {
++    this.pendingAppend = undefined;
+     this._rotateTimelineEpoch();
+     this._clearChunks();
+     this.chunkLoader.expireBefore();
+@@ -707,9 +733,20 @@ const loadCheckLoop = (
+     position: number,
+     duration: number,
+   ) => { timelineStartSeconds: number; timelineEpoch: number },
++  playback: {
++    pendingAppend: () => PendingAppend | undefined;
++    setPendingAppend: (append: PendingAppend) => void;
++    timelineEpoch: () => number;
++  },
+ ): CancellablePromise<void> => {
+   let cancelled = false;
+-  const inner = (): Promise<void> => {
++  const inner = async (): Promise<void> => {
++    // Until a cancelled loop's last chunk is on the timeline, it looks like it still
++    // needs loading, and its audio would be added twice.
++    await playback.pendingAppend()?.finished;
++    if (cancelled) {
++      return;
++    }
+     // TODO - this process is not great between here and the loadCheck.
+     // There's been some race conditions related to the current position.
+     const position = nextToLoad(system.audioStore.activeText!, maxBufferAhead);
+@@ -727,29 +764,41 @@ const loadCheckLoop = (
          chunk.setLoaded(result);
          // Clone the buffer before appending to prevent detachment during decodeAudioData
          const bufferForAppend = result.data.slice(0);
-+        let appended: AppendedMediaRange | void;
-         return system.audioSink
-           .appendMedia(bufferForAppend)
+-        return system.audioSink
+-          .appendMedia(bufferForAppend)
 -          .then(() => system.audioSink.decodeAudioData(result.data))
++        let appended: AppendedMediaRange | void;
++        const epoch = playback.timelineEpoch();
++        const appending = system.audioSink.appendMedia(bufferForAppend);
++        const finishing = appending
 +          .then((range) => {
 +            appended = range;
 +            return system.audioSink.decodeAudioData(result.data);
 +          })
            .then((buff) => {
++            if (epoch !== playback.timelineEpoch()) {
++              return; // the audio was cleared meanwhile
++            }
              const chunk = activeText.audio.chunks[position];
              if (chunk.audio) {
 -              const timeline = assignTimeline(
@@ -1203,6 +1384,40 @@ index 0e1b2de..8ece6fe 100644
                );
                pruneEvictedChunkState(activeText, system.audioSink, chunkLoader);
                releaseDecodedAudioBehindPosition(activeText);
+             } else {
+               chunk.reset(); // something interrupted, so reset
+             }
+-          })
+-          .then(() => inner());
++          });
++        playback.setPendingAppend({
++          appended: appending.catch(() => undefined),
++          finished: finishing.catch(() => undefined),
++        });
++        return finishing.then(() => inner());
+       } else {
+         return Promise.resolve();
+       }
+diff --git a/src/player/TTSActions.ts b/src/player/TTSActions.ts
+index 96fed59..9378415 100644
+--- a/src/player/TTSActions.ts
++++ b/src/player/TTSActions.ts
+@@ -110,13 +110,13 @@ export function createTTSActions(
+ 
+     toggleAutoscroll(): void {
+       const newValue = !player.autoScrollEnabled;
++      // Saved first, since scrolling to the current text checks the setting
++      void settings.updateSettings({ autoScrollPlayerView: newValue });
+       if (newValue) {
+         player.enableAutoScrollAndScrollToCurrent();
+       } else {
+         player.disableAutoScroll();
+       }
+-      // Persist the setting
+-      void settings.updateSettings({ autoScrollPlayerView: newValue });
+     },
+ 
+     isPlaying(): boolean {
 diff --git a/src/player/TTSPluginSettings.test.ts b/src/player/TTSPluginSettings.test.ts
 index 619980c..73b34a4 100644
 --- a/src/player/TTSPluginSettings.test.ts
@@ -3007,6 +3222,152 @@ index 0000000..aa7bb7f
 +  }
 +  return found;
 +}
+diff --git a/ui/codemirror/TTSCodeMirrorCore.test.ts b/ui/codemirror/TTSCodeMirrorCore.test.ts
+new file mode 100644
+index 0000000..8d0999d
+--- /dev/null
++++ b/ui/codemirror/TTSCodeMirrorCore.test.ts
+@@ -0,0 +1,58 @@
++import { describe, expect, it, vi } from "vitest";
++import { EditorView } from "@codemirror/view";
++import * as mobx from "mobx";
++import { createTTSActions } from "open-tts";
++import {
++  createTestAudioStore,
++  createTestSettingsStore,
++} from "open-tts/testing";
++import {
++  createPlayerSynchronizer,
++  createTTSHighlightExtension,
++  TTSEditorBridge,
++} from "./TTSCodeMirrorCore";
++
++const TEXT = "This is the first sentence. This is the second sentence.";
++
++describe("autoscroll", () => {
++  it("scrolls to the current text as soon as it is turned back on", async () => {
++    const player = createTestAudioStore();
++    const settings = await createTestSettingsStore();
++    const bridge = mobx.observable(
++      { activeEditor: undefined as EditorView | undefined },
++      { activeEditor: mobx.observable.ref },
++    ) as unknown as TTSEditorBridge;
++    const onAutoscroll = vi.fn();
++    const view = new EditorView({
++      doc: TEXT,
++      extensions: createTTSHighlightExtension(
++        player,
++        bridge,
++        settings.settings,
++        undefined,
++        onAutoscroll,
++      ),
++    });
++    mobx.runInAction(() => (bridge.activeEditor = view));
++    const dispose = createPlayerSynchronizer(player, bridge);
++    const actions = createTTSActions(player, settings, {
++      playSelection: () => {},
++    });
++    await player.startPlayer({
++      text: TEXT,
++      filename: "note.md",
++      start: 0,
++      end: TEXT.length,
++    });
++    actions.toggleAutoscroll();
++    expect(player.autoScrollEnabled).toBe(false);
++    onAutoscroll.mockClear();
++
++    actions.toggleAutoscroll();
++
++    expect(onAutoscroll).toHaveBeenCalledWith({ from: 0, to: 28 });
++    dispose();
++    view.destroy();
++    player.destroy();
++  });
++});
+diff --git a/ui/codemirror/TTSCodeMirrorCore.ts b/ui/codemirror/TTSCodeMirrorCore.ts
+index b19e952..b2665f0 100644
+--- a/ui/codemirror/TTSCodeMirrorCore.ts
++++ b/ui/codemirror/TTSCodeMirrorCore.ts
+@@ -8,6 +8,7 @@ import {
+   Decoration,
+   DecorationSet,
+   EditorView,
++  ViewPlugin,
+   ViewUpdate,
+ } from "@codemirror/view";
+ import * as mobx from "mobx";
+@@ -174,12 +175,32 @@ function createTTSHighlightField(
+   });
+ }
+ 
++/** How long after touching, wheeling, or typing a scroll still counts as the user's */
++const USER_SCROLL_MILLIS = 1500;
++
+ /** Handle text changes for TTS */
+ export function createTextChangeHandler(
+   player: AudioStore,
+   bridge: TTSEditorBridge,
+-) {
+-  return EditorView.updateListener.of((update: ViewUpdate) => {
++): Extension {
++  let lastUserInput = 0;
++  const onUserInput = () => {
++    lastUserInput = Date.now();
++  };
++  const trackUserInput = ViewPlugin.define((view) => {
++    const events = ["touchmove", "wheel", "pointerdown", "keydown"];
++    for (const event of events) {
++      view.scrollDOM.addEventListener(event, onUserInput, { passive: true });
++    }
++    return {
++      destroy() {
++        for (const event of events) {
++          view.scrollDOM.removeEventListener(event, onUserInput);
++        }
++      },
++    };
++  });
++  const onUpdate = EditorView.updateListener.of((update: ViewUpdate) => {
+     if (update.docChanged && bridge.activeEditor === update.view) {
+       // Loop through each change in the transaction
+       update.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+@@ -212,13 +233,15 @@ export function createTextChangeHandler(
+       const lastProgrammaticScroll = player.getLastProgrammaticScroll();
+       const timeSinceProgrammatic = Date.now() - lastProgrammaticScroll;
+ 
+-      // If it's been more than 100ms since our last programmatic scroll,
+-      // this is likely a user scroll
+-      if (timeSinceProgrammatic > 100) {
++      // The viewport also changes when lines are measured or the app returns from
++      // the background, so only a scroll that follows user input counts as theirs
++      const isUserScroll = Date.now() - lastUserInput < USER_SCROLL_MILLIS;
++      if (timeSinceProgrammatic > 100 && isUserScroll) {
+         player.disableAutoScroll();
+       }
+     }
+   });
++  return [trackUserInput, onUpdate];
+ }
+ 
+ /** Synchronize player state with editor highlighting */
+@@ -228,12 +251,15 @@ export function createPlayerSynchronizer(
+ ): () => void {
+   type State = {
+     state: TTSCodeMirrorState;
++    /** so that turning autoscroll on updates the editor, which scrolls it */
++    autoScroll: boolean;
+     editorView: EditorView | undefined;
+   };
+ 
+   return mobx.reaction(
+     (): State => ({
+       state: playerToCodeMirrorState(player),
++      autoScroll: player.autoScrollEnabled,
+       editorView: bridge.activeEditor,
+     }),
+     ({ state: newState, editorView: newEditor }: State, previous?: State) => {
 diff --git a/ui/codemirror/TTSWordHighlight.test.ts b/ui/codemirror/TTSWordHighlight.test.ts
 new file mode 100644
 index 0000000..8e5d040
@@ -4436,10 +4797,10 @@ index 0000000..4ca4b39
 +}
 diff --git a/ui/rendered/RenderedHighlighter.ts b/ui/rendered/RenderedHighlighter.ts
 new file mode 100644
-index 0000000..bb75896
+index 0000000..707c72d
 --- /dev/null
 +++ b/ui/rendered/RenderedHighlighter.ts
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,165 @@
 +import {
 +  AudioSink,
 +  AudioStore,
@@ -4488,6 +4849,7 @@ index 0000000..bb75896
 +  private previous: { root: Element; sentence: Range } | null = null;
 +  /** paints in the window showing the current root; null when nothing is painted */
 +  private painter: HighlightPainter | null = null;
++  private wasAutoScrolling = false;
 +
 +  constructor(
 +    private player: AudioStore,
@@ -4512,7 +4874,11 @@ index 0000000..bb75896
 +    if (this.match?.chunk !== chunk || this.match.root !== root) {
 +      this.match = this.matchChunk(chunk, root);
 +      this.paintSentence();
++      this.scrollToSentence();
++    } else if (this.player.autoScrollEnabled && !this.wasAutoScrolling) {
++      this.scrollToSentence();
 +    }
++    this.wasAutoScrolling = this.player.autoScrollEnabled;
 +    this.paintWord();
 +  }
 +
@@ -4562,6 +4928,10 @@ index 0000000..bb75896
 +    const painter = this.painter!;
 +    painter.set(SENTENCE_HIGHLIGHT, match.sentence);
 +    painter.delete(WORD_HIGHLIGHT);
++  }
++
++  private scrollToSentence(): void {
++    const match = this.match!;
 +    if (!this.player.autoScrollEnabled) {
 +      return;
 +    }
