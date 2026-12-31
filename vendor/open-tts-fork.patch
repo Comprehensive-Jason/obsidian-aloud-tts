@@ -46,8 +46,33 @@ index 5d771cd..e18c462 100644
      });
      await this.db.put("audioMetadata", {
        hash,
+diff --git a/src/browser/WebAudioSink.test.ts b/src/browser/WebAudioSink.test.ts
+index e5bc41c..94ca15e 100644
+--- a/src/browser/WebAudioSink.test.ts
++++ b/src/browser/WebAudioSink.test.ts
+@@ -126,4 +126,20 @@ describe("WebAudioSink", () => {
+     expect(FakeMediaSource.instances).toHaveLength(1);
+     await expect(unusedSink.ensureReady()).rejects.toThrow(/destroyed/i);
+   });
++
++  it("keeps a rate set before the first media load", async () => {
++    // jsdom skips the browser's reset of playbackRate when src is assigned
++    vi.spyOn(HTMLMediaElement.prototype, "src", "set").mockImplementation(
++      function (this: HTMLMediaElement) {
++        this.playbackRate = this.defaultPlaybackRate;
++      },
++    );
++    const sink = WebAudioSink.createLazy();
++    sink.setRate(1.5);
++
++    await sink.switchMedia(new ArrayBuffer(16));
++
++    expect(sink.audioElement.playbackRate).toBe(1.5);
++    sink.destroy();
++  });
+ });
 diff --git a/src/browser/WebAudioSink.ts b/src/browser/WebAudioSink.ts
-index 33baca3..034404c 100644
+index 33baca3..72678ce 100644
 --- a/src/browser/WebAudioSink.ts
 +++ b/src/browser/WebAudioSink.ts
 @@ -1,5 +1,10 @@
@@ -62,7 +87,17 @@ index 33baca3..034404c 100644
  import { CancellablePromise } from "../player/CancellablePromise";
  
  type WindowWithManagedMediaSource = Window & {
-@@ -199,7 +204,7 @@ export class WebAudioSink implements AudioSink {
+@@ -135,6 +140,9 @@ export class WebAudioSink implements AudioSink {
+   }
+ 
+   setRate(rate: number): void {
++    // Assigning src resets playbackRate to defaultPlaybackRate, and the first
++    // media load assigns it after the rate was set.
++    this._audio.defaultPlaybackRate = rate;
+     this._audio.playbackRate = rate;
+   }
+ 
+@@ -199,7 +207,7 @@ export class WebAudioSink implements AudioSink {
      this._updateTrackStatus();
    }
  
@@ -71,7 +106,7 @@ index 33baca3..034404c 100644
      const sb = await this.ensureReady();
      await onceBuffUpdateEnd(sb);
      const buffered = sb.buffered;
-@@ -207,11 +212,15 @@ export class WebAudioSink implements AudioSink {
+@@ -207,11 +215,15 @@ export class WebAudioSink implements AudioSink {
        sb.timestampOffset = buffered.end(buffered.length - 1);
        await onceBuffUpdateEnd(sb);
      }
