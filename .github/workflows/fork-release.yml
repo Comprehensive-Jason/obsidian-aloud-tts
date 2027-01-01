@@ -1,0 +1,91 @@
+name: Release fork test build
+
+# Builds the BRAT pre-release for tags like 0.16.2-fork9. These differ from official
+# releases: the version in the repo stays at the upstream one, and open-tts is the
+# build in vendor/ instead of a published release.
+on:
+  push:
+    tags:
+      - "*-fork*"
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Validate tag
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork[0-9]+$ ]]; then
+            echo "Invalid fork tag: $GITHUB_REF_NAME (expected e.g. 0.16.2-fork9)" >&2
+            exit 1
+          fi
+
+      - name: Check and build plugin
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run lint
+          npm run format:check
+          npm run test
+          npm run build
+
+      # BRAT warns at every startup if the manifest's version isn't the tag.
+      - name: Set manifest version to the tag
+        run: |
+          set -euo pipefail
+          jq --arg v "$GITHUB_REF_NAME" '.version = $v' manifest.json > "$RUNNER_TEMP/manifest.json"
+          mv "$RUNNER_TEMP/manifest.json" manifest.json
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-assets
+          path: |
+            main.js
+            manifest.json
+            styles.css
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets
+
+      - name: Create pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME was already released by hand, leaving it as is"
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --prerelease \
+            --title "$GITHUB_REF_NAME (test build of integration)" \
+            --notes "Test build of the \`integration\` branch for BRAT. Not an official release; use upstream releases for normal installs." \
+            main.js manifest.json styles.css

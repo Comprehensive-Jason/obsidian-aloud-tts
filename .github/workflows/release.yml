@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "*"
+      # Fork test builds have their own workflow: fork-release.yml
+      - "!*-fork*"
   workflow_dispatch:
     inputs:
       version:
