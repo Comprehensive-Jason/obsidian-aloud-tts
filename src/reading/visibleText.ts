@@ -10,7 +10,15 @@ const LINE_MARKERS =
   /^(?:\s|>|(?:[-*+]|\d+[.)])\s(?:\[[^\]]\]\s)?|\[![^\]]*\][+-]?)+/;
 
 /** Lines that can't continue the paragraph above: blanks, items, headings, rows */
-const NEW_BLOCK = /^[\s>]*(?:$|[-*+]\s|\d+[.)]\s|#|\|)/;
+export const NEW_BLOCK = /^[\s>]*(?:$|[-*+]\s|\d+[.)]\s|#|\|)/;
+
+const IMAGES =
+  /!\[[^\]\n]*\]\([^)\n]*\)|!\[\[[^\]|#\n]*\.(?:png|jpe?g|gif|webp|avif|svg|bmp|mp[34]|webm|ogg|wav|m4a|mov|pdf)(?:[|#][^\]\n]*)?\]\]/gi;
+
+/** Whether markdown has words to read, unlike a rule or an image on its own */
+export function isSpeakable(source: string): boolean {
+  return /[\p{L}\p{N}]/u.test(source.replace(IMAGES, ""));
+}
 
 /**
  * Where a view's readable area starts on screen. Phones draw the status bar and

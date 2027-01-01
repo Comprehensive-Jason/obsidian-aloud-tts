@@ -2,6 +2,7 @@ import { MarkdownView } from "obsidian";
 import { AudioTextChunk } from "open-tts";
 import { locateInSource } from "./locateInSource";
 import {
+  isSpeakable,
   startingTextOffset,
   startLimit,
   visibleTextOffset,
@@ -110,10 +111,13 @@ export function firstVisibleOffset(view: MarkdownView): number {
     if (sectionTop > limit) {
       break;
     }
+    const source = view.data.slice(start.offset, end.offset);
+    if (!isSpeakable(source)) {
+      continue;
+    }
     if (sectionTop >= top) {
       return start.offset;
     }
-    const source = view.data.slice(start.offset, end.offset);
     const inSection = startingTextOffset(el, top, limit, source);
     if (inSection !== null) {
       return start.offset + inSection;
