@@ -138,6 +138,17 @@ const obsidianTheme = EditorView.theme({
   },
 });
 
+/**
+ * Where the first line with text starts and ends. A chunk runs up to the start
+ * of the next one, which can be a callout, image, or table drawn as one block.
+ * Scrolling to all of it would center that block, pushing the text off screen.
+ */
+function firstLineOfText(text: string): { start: number; end: number } {
+  const start = text.search(/\S|$/);
+  const line = text.slice(start).split("\n", 1)[0].trimEnd();
+  return { start, end: start + line.length };
+}
+
 export function TTSCodeMirror(
   player: AudioStore,
   settings: TTSPluginSettingsStore,
@@ -168,10 +179,19 @@ export function TTSCodeMirror(
         if (editorView && isWidgetScrolledByHighlighter(editorView, player)) {
           return;
         }
-        const fromPos = obsidianEditor.offsetToPos(from);
-        const toPos = obsidianEditor.offsetToPos(to);
+        const text = obsidianEditor.getRange(
+          obsidianEditor.offsetToPos(from),
+          obsidianEditor.offsetToPos(to),
+        );
+        const line = firstLineOfText(text);
         player.markProgrammaticScroll();
-        obsidianEditor.scrollIntoView({ from: fromPos, to: toPos }, true);
+        obsidianEditor.scrollIntoView(
+          {
+            from: obsidianEditor.offsetToPos(from + line.start),
+            to: obsidianEditor.offsetToPos(from + line.end),
+          },
+          true,
+        );
       },
     ),
     createWordHighlightExtension(
