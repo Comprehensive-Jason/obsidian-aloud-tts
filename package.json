@@ -34,7 +34,7 @@
     "mobx": "^6.13.3",
     "mobx-react-lite": "^4.0.7",
     "obsidian": "^1.16.0",
-    "open-tts": "file:vendor/open-tts-0.3.0-fork.6.tgz",
+    "open-tts": "file:vendor/open-tts-0.3.0-fork.7.tgz",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
