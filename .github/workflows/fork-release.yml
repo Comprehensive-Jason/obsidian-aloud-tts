@@ -1,6 +1,6 @@
 name: Release fork test build
 
-# Builds the BRAT pre-release for tags like 0.16.2-fork9.10. These differ from official
+# Builds the BRAT pre-release for tags like 0.16.2-fork09. These differ from official
 # releases: the version in the repo stays at the upstream one, and open-tts is the
 # build in vendor/ instead of a published release.
 on:
@@ -26,14 +26,13 @@ jobs:
         with:
           node-version: "24"
 
-      # BRAT sorts tags as semver, where "fork10" is text that sorts before "fork9", so
-      # the build number needs its own dot: 0.16.2-fork9.10, then 0.16.2-fork9.11. From
-      # the next upstream version, use e.g. 0.16.3-fork.12.
+      # Always two digits: BRAT sorts tags as text, where fork10 comes before fork9 but
+      # after fork09.
       - name: Validate tag
         run: |
           set -euo pipefail
-          if [[ ! "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork9?\.[0-9]+$ ]]; then
-            echo "Invalid fork tag: $GITHUB_REF_NAME (expected e.g. 0.16.2-fork9.10)" >&2
+          if [[ ! "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork[0-9]{2}$ ]]; then
+            echo "Invalid fork tag: $GITHUB_REF_NAME (expected e.g. 0.16.2-fork09)" >&2
             exit 1
           fi
 
