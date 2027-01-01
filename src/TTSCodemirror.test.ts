@@ -137,7 +137,10 @@ describe("TTSCodemirror", () => {
     async function scrolledText(
       doc: string,
       chunk: string,
+      calloutTypeHandling: "read" | "skip" = "skip",
     ): Promise<string | null> {
+      const settings = await createTestSettingsStore();
+      await settings.updateSettings({ calloutTypeHandling });
       const scrollIntoView = vi.fn();
       const offsetToPos = (offset: number) => ({ line: 0, ch: offset });
       const bridge = {
@@ -151,7 +154,7 @@ describe("TTSCodemirror", () => {
       };
       TTSCodeMirror(
         createTestAudioStore(),
-        await createTestSettingsStore(),
+        settings,
         new FakeAudioSink(),
         bridge as any,
       );
@@ -189,6 +192,12 @@ describe("TTSCodemirror", () => {
       const doc = "![[a.png]]\n\nBelow the image.  \nMore.";
 
       expect(await scrolledText(doc, doc)).toBe("Below the image.");
+    });
+
+    it("goes to an untitled callout when its type is read", async () => {
+      const doc = "> [!success]-\n> Body.";
+
+      expect(await scrolledText(doc, doc, "read")).toBe("> [!success]-");
     });
 
     it("stays put when nothing is left to read", async () => {

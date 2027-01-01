@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import {
   AudioSink,
   AudioStore,
+  CalloutTypeHandling,
   TTSPluginSettingsStore,
   cleanMarkup,
 } from "open-tts";
@@ -149,10 +150,13 @@ const obsidianTheme = EditorView.theme({
  * callout or table. Each is drawn as one block, and scrolling to a tall one would
  * push the text off screen.
  */
-function firstSpokenLine(text: string): { start: number; end: number } | null {
+function firstSpokenLine(
+  text: string,
+  calloutTypes: CalloutTypeHandling,
+): { start: number; end: number } | null {
   let lineStart = 0;
   for (const line of text.split("\n")) {
-    if (cleanMarkup(line).trim()) {
+    if (cleanMarkup(line, calloutTypes).trim()) {
       const start = lineStart + line.search(/\S/);
       return { start, end: lineStart + line.trimEnd().length };
     }
@@ -195,7 +199,10 @@ export function TTSCodeMirror(
           obsidianEditor.offsetToPos(from),
           obsidianEditor.offsetToPos(to),
         );
-        const line = firstSpokenLine(text);
+        const line = firstSpokenLine(
+          text,
+          settings.settings.calloutTypeHandling,
+        );
         if (!line) {
           return;
         }
