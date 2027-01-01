@@ -34,9 +34,12 @@ export function paragraphStarts(source: string): Set<number> {
     const opened = range && range.from < offset ? range : undefined;
     const opensFence = opened?.kind === "fence";
     const opensComment = opened?.kind === "comment" && opened.to >= offset;
+    const outsideComment =
+      opened?.kind === "comment" || opened?.kind === "html"
+        ? line.slice(0, opened.from - from) + line.slice(opened.to - from)
+        : line;
     // the speech engine doesn't know HTML comments, so it would read one aloud
-    const shown =
-      opened?.kind === "html" ? line.slice(0, opened.from - from) : line;
+    const shown = opened?.kind === "html" ? outsideComment : line;
     const isStart =
       previous === null ||
       BLANK_OR_HEADING.test(previous) ||
@@ -52,7 +55,8 @@ export function paragraphStarts(source: string): Set<number> {
     ) {
       starts.add(bodyStart + from);
     }
-    previous = line;
+    // a comment on its own line separates paragraphs
+    previous = isSpeakable(line) && !isSpeakable(outsideComment) ? null : line;
   }
   return starts;
 }

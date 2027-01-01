@@ -66,6 +66,12 @@ describe("paragraphStarts", () => {
       starts: ["One", "After"],
     },
     {
+      name: "only the comment when text follows it directly",
+      source:
+        "One\n\n<!-- draft -->\nTwo\n\n%% note %%\nThree\n\n<!-- c --> Four",
+      starts: ["One", "Two", "%% note %%", "Three", "<!-- c --> Four"],
+    },
+    {
       name: "nothing in embedded notes",
       source: "Intro\n\n![[Note]]",
       starts: ["Intro", "![[Note]]"],
