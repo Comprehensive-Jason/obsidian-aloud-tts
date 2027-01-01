@@ -2,7 +2,12 @@ import * as mobx from "mobx";
 import * as React from "react";
 import { createRoot, Root } from "react-dom/client";
 import { App, MarkdownView } from "obsidian";
-import { AudioSink, AudioStore, TTSPluginSettingsStore } from "open-tts";
+import {
+  AudioSink,
+  AudioStore,
+  AudioTextChunk,
+  TTSPluginSettingsStore,
+} from "open-tts";
 import { PlayerView, RenderedHighlighter } from "open-tts/ui";
 import { ObsidianBridge } from "../ObsidianBridge";
 import { ObsidianTooltipProvider } from "../util/ObsidianTooltipService";
@@ -24,6 +29,8 @@ interface MountedPlayer {
 export class ReadingViewSupport {
   private players = new Map<MarkdownView, MountedPlayer>();
   private highlighter: RenderedHighlighter;
+  /** the last sentence whose section was scrolled to */
+  private scrolledFor: AudioTextChunk | null = null;
   /** bumped on layout and leaf changes so players re-check whether to show */
   private layoutVersion = mobx.observable.box(0);
   private frame: number | undefined;
@@ -41,15 +48,11 @@ export class ReadingViewSupport {
       player,
       sink,
       settings.settings,
-      (chunk) => {
-        const view = this.activeReadingView();
-        return view && this.isPlayingFrom(view)
-          ? findReadingRoot(view, chunk, view.data)
-          : null;
-      },
+      (chunk) => this.findRoot(chunk),
     );
     this.app.workspace.on("layout-change", this.onLayoutChange);
     this.app.workspace.on("active-leaf-change", this.onLayoutChange);
+    this.app.workspace.on("file-open", this.onLayoutChange);
     this.onLayoutChange();
     this.timer = window.setTimeout(this.tick, 0);
   }
@@ -58,6 +61,7 @@ export class ReadingViewSupport {
     this.destroyed = true;
     this.app.workspace.off("layout-change", this.onLayoutChange);
     this.app.workspace.off("active-leaf-change", this.onLayoutChange);
+    this.app.workspace.off("file-open", this.onLayoutChange);
     if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
     if (this.timer !== undefined) window.clearTimeout(this.timer);
     this.highlighter.clear();
@@ -68,6 +72,19 @@ export class ReadingViewSupport {
     this.players.clear();
   }
 
+  private findRoot(chunk: AudioTextChunk): Element | null {
+    const view = this.activeReadingView();
+    if (!view || !this.isPlayingFrom(view)) {
+      return null;
+    }
+    // once per sentence, so scrolling away isn't undone on the next frame
+    const mayScroll =
+      this.player.autoScrollEnabled && this.scrolledFor !== chunk;
+    const root = findReadingRoot(view, chunk, view.data, mayScroll);
+    this.scrolledFor = this.player.autoScrollEnabled ? chunk : null;
+    return root;
+  }
+
   private activeReadingView(): MarkdownView | null {
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     return isReadingView(view) ? view : null;
@@ -75,8 +92,11 @@ export class ReadingViewSupport {
 
   /** Whether the playing text came from this view's note */
   private isPlayingFrom(view: MarkdownView): boolean {
-    const filename = this.player.activeText?.audio.filename;
-    return !!filename && !!view.file && filename.startsWith(view.file.path);
+    const { file } = view;
+    return (
+      !!file &&
+      this.player.activeText?.audio.filename === `${file.path}/${file.name}`
+    );
   }
 
   private tick = (): void => {

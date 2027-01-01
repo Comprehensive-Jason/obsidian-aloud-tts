@@ -22,8 +22,9 @@ import { readEmbed } from "./util/readEmbed";
 import {
   firstVisibleOffset,
   isReadingView,
-  selectedSourceRange,
+  selectedText,
 } from "./reading/readingSections";
+import { locateInSource } from "./reading/locateInSource";
 import { offscreenCursorStart } from "./reading/editorPosition";
 import { hashString } from "open-tts";
 import { TTSPluginSettingsStore } from "open-tts";
@@ -650,17 +651,22 @@ export class ObsidianBridgeImpl implements ObsidianBridge {
    * on screen to the end of the note.
    */
   triggerReadingSelection(view: MarkdownView) {
-    this._setActiveEditor();
     const source = view.data;
-    const selected = selectedSourceRange(view, source);
-    const start = selected?.start ?? firstVisibleOffset(view);
-    const end = selected?.end ?? source.length;
-    const text = source.slice(start, end);
-    if (text.trim()) {
-      this.startTrack(this.audio, view.file, text, start);
-    } else {
-      new Notice("No text to speak");
+    const selection = selectedText(view);
+    const selected =
+      selection && locateInSource(source, selection.text, selection.from);
+    if (selection && !selected) {
+      new Notice("Couldn't find the selected text in this note");
+      return;
     }
+    const start = selected?.start ?? firstVisibleOffset(view);
+    const text = selected?.text ?? source.slice(start);
+    if (!text.trim()) {
+      new Notice("No text to speak");
+      return;
+    }
+    this._setActiveEditor();
+    this.startTrack(this.audio, view.file, text, start);
   }
 
   /** Resolves the text's embeds, then starts playing it from `start` in the file */

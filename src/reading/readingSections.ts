@@ -1,6 +1,5 @@
 import { MarkdownView } from "obsidian";
 import { AudioTextChunk } from "open-tts";
-import { locateInSource } from "./locateInSource";
 import {
   isSpeakable,
   startingTextOffset,
@@ -51,13 +50,14 @@ export function isReadingView(view: MarkdownView | null): boolean {
 
 /**
  * The rendered element showing a chunk in Reading View: its section, or the
- * embed inside that section for embedded text. Scrolls an unrendered section
- * into existence and returns null until it has rendered.
+ * embed inside that section for embedded text. Returns null until its
+ * section has rendered, which `mayScroll` lets this scroll to.
  */
 export function findReadingRoot(
   view: MarkdownView,
   chunk: AudioTextChunk,
   source: string,
+  mayScroll: boolean,
 ): Element | null {
   if (!isReadingView(view)) {
     return null;
@@ -71,7 +71,9 @@ export function findReadingRoot(
     return null;
   }
   if (!first.rendered || !first.el.isConnected) {
-    preview(view).applyScroll?.(first.start.line);
+    if (mayScroll) {
+      preview(view).applyScroll?.(first.start.line);
+    }
     return null;
   }
   if (chunk.embedded) {
@@ -141,28 +143,24 @@ export function firstVisibleOffset(view: MarkdownView): number {
   return (next ?? sections[sections.length - 1])?.start.offset ?? 0;
 }
 
-/** The source span of the text selected in Reading View, if any */
-export function selectedSourceRange(
+/**
+ * The text selected in Reading View, if any, and the source offset of the
+ * section it starts in
+ */
+export function selectedText(
   view: MarkdownView,
-  source: string,
-): { start: number; end: number } | null {
+): { text: string; from: number } | null {
   const container = preview(view).containerEl;
   const selection = container.ownerDocument.getSelection();
-  if (
-    !selection ||
-    selection.isCollapsed ||
-    !selection.anchorNode ||
-    !container.contains(selection.anchorNode)
-  ) {
+  const text = selection?.toString() ?? "";
+  if (!selection?.rangeCount || !text.trim()) {
     return null;
   }
-  const anchor = selection.anchorNode;
-  const section = noteSections(view).find((candidate) =>
-    candidate.el.contains(anchor),
-  );
-  return locateInSource(
-    source,
-    selection.toString(),
-    section?.start.offset ?? 0,
-  );
+  // not the anchor, which is the end of a selection dragged upward
+  const first = selection.getRangeAt(0).startContainer;
+  if (!container.contains(first)) {
+    return null;
+  }
+  const section = noteSections(view).find(({ el }) => el.contains(first));
+  return { text, from: section?.start.offset ?? 0 };
 }
