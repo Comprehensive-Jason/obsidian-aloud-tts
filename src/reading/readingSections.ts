@@ -116,14 +116,13 @@ export function firstVisibleOffset(view: MarkdownView): number {
     if (!isSpeakable(source)) {
       continue;
     }
-    // a section can open with a comment, which Reading View doesn't show
+    // Reading View doesn't show a comment that opens a section
+    if (sectionTop >= top && !/^\s*(?:%%|<!--)/.test(source)) {
+      return start.offset;
+    }
     const inSection = startingTextOffset(el, top, limit, source);
     if (inSection !== null) {
       return start.offset + inSection;
-    }
-    // no text to find, as with math
-    if (sectionTop >= top && !el.textContent?.trim()) {
-      return start.offset;
     }
   }
   for (const { el, start, end } of onScreen) {
