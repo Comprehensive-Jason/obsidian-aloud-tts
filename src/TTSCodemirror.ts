@@ -3,7 +3,12 @@ import { EditorView, Panel, ViewPlugin, showPanel } from "@codemirror/view";
 import { editorEditorField, editorInfoField } from "obsidian";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
-import { AudioSink, AudioStore, TTSPluginSettingsStore } from "open-tts";
+import {
+  AudioSink,
+  AudioStore,
+  TTSPluginSettingsStore,
+  cleanMarkup,
+} from "open-tts";
 import {
   createDOM,
   destroyDOM,
@@ -139,14 +144,21 @@ const obsidianTheme = EditorView.theme({
 });
 
 /**
- * Where the first line with text starts and ends. A chunk runs up to the start
- * of the next one, which can be a callout, image, or table drawn as one block.
- * Scrolling to all of it would center that block, pushing the text off screen.
+ * Where the first line with something to speak starts and ends. A chunk can
+ * begin with an image and runs up to the start of the next chunk, which can be a
+ * callout or table. Each is drawn as one block, and scrolling to a tall one would
+ * push the text off screen.
  */
-function firstLineOfText(text: string): { start: number; end: number } {
-  const start = text.search(/\S|$/);
-  const line = text.slice(start).split("\n", 1)[0].trimEnd();
-  return { start, end: start + line.length };
+function firstSpokenLine(text: string): { start: number; end: number } | null {
+  let lineStart = 0;
+  for (const line of text.split("\n")) {
+    if (cleanMarkup(line).trim()) {
+      const start = lineStart + line.search(/\S/);
+      return { start, end: lineStart + line.trimEnd().length };
+    }
+    lineStart += line.length + 1;
+  }
+  return null;
 }
 
 export function TTSCodeMirror(
@@ -183,7 +195,10 @@ export function TTSCodeMirror(
           obsidianEditor.offsetToPos(from),
           obsidianEditor.offsetToPos(to),
         );
-        const line = firstLineOfText(text);
+        const line = firstSpokenLine(text);
+        if (!line) {
+          return;
+        }
         player.markProgrammaticScroll();
         obsidianEditor.scrollIntoView(
           {

@@ -134,7 +134,10 @@ describe("TTSCodemirror", () => {
 
   describe("autoscroll", () => {
     /** The text scrolled to when the chunk is read */
-    async function scrolledText(doc: string, chunk: string): Promise<string> {
+    async function scrolledText(
+      doc: string,
+      chunk: string,
+    ): Promise<string | null> {
       const scrollIntoView = vi.fn();
       const offsetToPos = (offset: number) => ({ line: 0, ch: offset });
       const bridge = {
@@ -156,7 +159,10 @@ describe("TTSCodemirror", () => {
         .lastCall![4]!;
       const from = doc.indexOf(chunk);
       onAutoscroll({ from, to: from + chunk.length });
-      const [range, center] = scrollIntoView.mock.lastCall!;
+      if (!scrollIntoView.mock.lastCall) {
+        return null;
+      }
+      const [range, center] = scrollIntoView.mock.lastCall;
       expect(center).toBe(true);
       return doc.slice(range.from.ch, range.to.ch);
     }
@@ -177,6 +183,18 @@ describe("TTSCodemirror", () => {
 
     it("skips blank lines before the sentence", async () => {
       expect(await scrolledText("One.\n\nTwo.", "\n\nTwo.")).toBe("Two.");
+    });
+
+    it("skips an image above the sentence", async () => {
+      const doc = "![[a.png]]\n\nBelow the image.  \nMore.";
+
+      expect(await scrolledText(doc, doc)).toBe("Below the image.");
+    });
+
+    it("stays put when nothing is left to read", async () => {
+      const doc = "One. \n\n> [!note] Title";
+
+      expect(await scrolledText(doc, " \n\n")).toBeNull();
     });
   });
 
