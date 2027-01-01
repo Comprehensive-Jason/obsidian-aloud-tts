@@ -1,91 +1,71 @@
 import { isSpeakable, NEW_BLOCK } from "./visibleText";
 
-const FENCE = /^(?:\s|>|[-*+]\s|\d+[.)]\s)*(`{3,}|~{3,})(.*)$/;
 const RULE = /^[\s>]*([-*_])(?:\s*\1){2,}\s*$/;
 const BLANK_OR_HEADING = /^[\s>]*(?:$|#{1,6}\s)/;
 const QUOTED = /^\s*>/;
-const COMMENTS = [
-  { open: "%%", close: "%%" },
-  { open: "<!--", close: "-->" },
-];
+const PROPERTIES = /^---[ \t]*\r?\n[\s\S]*?\n---[ \t]*(?:\r?\n|$)/;
+
+/**
+ * Code and comments, found the way open-tts finds them, plus HTML comments. In
+ * one pass, so that whichever starts first wins: escapes and link targets,
+ * fenced blocks, inline code, unpaired backticks, comments.
+ */
+const CODE_OR_COMMENT =
+  /\\.|\]\((?:[^()\s]|\([^()\s]*\))*|(?<fence>^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?<mark>`{3,}(?=[^`\n]*$)|~{3,}).*(?:[\r\n][\s\S]*?(?:^[ \t>]*\k<mark>[`~]*[ \t]*$|(?![\s\S]))|(?![\s\S])))|(?<span>(?<ticks>`+)(?!\n[ \t]*\r?\n)[^`](?:(?:(?!\n[ \t]*\r?\n)[\s\S])*?[^`])?\k<ticks>(?!`))|`+|(?<comment>%%[\s\S]*?(?:%%|(?![\s\S]))|<!--[\s\S]*?(?:-->|(?![\s\S])))/gm;
+
+interface Range {
+  from: number;
+  to: number;
+  isBlock: boolean;
+}
+
+function codeAndComments(source: string, bodyStart: number): Range[] {
+  return [...source.slice(bodyStart).matchAll(CODE_OR_COMMENT)]
+    .filter(({ groups }) => groups?.fence || groups?.span || groups?.comment)
+    .map((match) => ({
+      from: bodyStart + (match.index ?? 0),
+      to: bodyStart + (match.index ?? 0) + match[0].length,
+      isBlock: !match.groups?.span,
+    }));
+}
 
 /**
  * Offsets of the lines in a note that playback can start from: the first line
- * of each paragraph, item, heading, or code block. Starting inside a comment or
- * code block would hide its opening mark, and read it as ordinary text.
+ * of each paragraph, item, heading, code block, or comment. Starting inside a
+ * comment or code block would hide its opening mark, and read it as ordinary
+ * text.
  */
 export function paragraphStarts(source: string): Set<number> {
   const starts = new Set<number>();
-  let fence: string | null = null;
-  let commentClose: string | null = null;
-  let inProperties = false;
+  const bodyStart = PROPERTIES.exec(source)?.[0].length ?? 0;
+  const ranges = codeAndComments(source, bodyStart);
   let previous: string | null = null;
-  let offset = 0;
-  for (const line of source.split("\n")) {
-    const lineStart = offset;
+  let offset = bodyStart;
+  let next = 0;
+  for (const line of source.slice(bodyStart).split("\n")) {
+    const from = offset;
     offset += line.length + 1;
-
-    if (lineStart === 0 && /^---\s*$/.test(line)) {
-      inProperties = true;
+    while (next < ranges.length && ranges[next].to <= from) {
+      next++;
+    }
+    const range = ranges[next];
+    if (range && range.from < from) {
+      previous = range.isBlock ? null : line;
       continue;
     }
-    if (inProperties) {
-      inProperties = !/^---\s*$/.test(line);
-      continue;
+    const opensBlock =
+      !!range?.isBlock && range.from < offset && range.to >= offset;
+    const isStart =
+      previous === null ||
+      BLANK_OR_HEADING.test(previous) ||
+      RULE.test(previous) ||
+      NEW_BLOCK.test(line) ||
+      (QUOTED.test(line) && !QUOTED.test(previous)) ||
+      (opensBlock && range.from === from);
+    if (isStart && !RULE.test(line) && (isSpeakable(line) || opensBlock)) {
+      starts.add(from);
     }
-    const mark = FENCE.exec(line);
-    if (fence) {
-      if (mark?.[1].startsWith(fence) && !mark[2].trim()) {
-        fence = null;
-        previous = null;
-      }
-      continue;
-    }
-    const startedInComment = commentClose !== null;
-    if (!startedInComment) {
-      const isStart =
-        previous === null ||
-        BLANK_OR_HEADING.test(previous) ||
-        RULE.test(previous) ||
-        NEW_BLOCK.test(line) ||
-        (QUOTED.test(line) && !QUOTED.test(previous)) ||
-        !!mark;
-      if (isStart && !RULE.test(line) && (mark || isSpeakable(line))) {
-        starts.add(lineStart);
-      }
-      if (mark) {
-        fence = mark[1];
-        continue;
-      }
-    }
-    commentClose = openCommentAfter(line, commentClose);
-    previous = startedInComment && !commentClose ? null : line;
+    previous = line;
   }
   return starts;
-}
-
-/** What closes the comment still open at the end of a line, if one is */
-function openCommentAfter(line: string, close: string | null): string | null {
-  let rest = close ? line : line.replace(/`[^`]*`/g, "");
-  for (;;) {
-    if (close) {
-      const end = rest.indexOf(close);
-      if (end < 0) {
-        return close;
-      }
-      rest = rest.slice(end + close.length);
-      close = null;
-    }
-    const next = COMMENTS.map((comment) => ({
-      ...comment,
-      at: rest.indexOf(comment.open),
-    }))
-      .filter(({ at }) => at >= 0)
-      .sort((a, b) => a.at - b.at)[0];
-    if (!next) {
-      return null;
-    }
-    rest = rest.slice(next.at + next.open.length);
-    close = next.close;
-  }
 }

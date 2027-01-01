@@ -4,9 +4,9 @@ import { paragraphStarts } from "./paragraphStarts";
 describe("paragraphStarts", () => {
   it.each([
     {
-      name: "a comment's lines",
+      name: "a comment's lines after its opening mark",
       source: "%%\nsecret\n\n![[Private]]\n%%\nAfter",
-      starts: ["After"],
+      starts: ["%%", "After"],
     },
     {
       name: "an HTML comment's lines",
@@ -39,6 +39,26 @@ describe("paragraphStarts", () => {
       name: "only real comments, not marks in code",
       source: "Use `%%` here\n\nAfter\n> [!info]\n> body",
       starts: ["Use `%%` here", "After", "> [!info]"],
+    },
+    {
+      name: "a comment's lines after an escaped mark and a double-backtick span",
+      source: "A \\%% b ``%%`` c\n\n%%\nsecret\n\n![[Private]]\n%%\n\nAfter",
+      starts: ["A \\%% b ``%%`` c", "%%", "After"],
+    },
+    {
+      name: "the rest of a code block that shows a fence in a list",
+      source: "```md\n- ```\n\n![[Sample]]\n```\n\nAfter",
+      starts: ["```md", "After"],
+    },
+    {
+      name: "nothing after code written with three backticks inline",
+      source: "```example```\n\nAfter",
+      starts: ["```example```", "After"],
+    },
+    {
+      name: "only the rule when a note opens with one",
+      source: "---\n\nText\n\nMore",
+      starts: ["Text", "More"],
     },
     {
       name: "nothing in embedded notes",

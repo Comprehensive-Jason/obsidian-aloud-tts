@@ -123,7 +123,17 @@ function sourceOffsetOf(
     }
     copiesBefore += blockText === text ? 1 : 0;
   }
-  return lineOffsetOf(text, source, copiesBefore);
+  const offset = lineOffsetOf(text, source, copiesBefore);
+  return wanted.closest("pre") ? fenceBefore(offset, source) : offset;
+}
+
+/** Offset of the mark that opens a code block, so its text still reads as code */
+function fenceBefore(offset: number, source: string): number {
+  const fences = [...source.matchAll(/^[ \t>]*(?:`{3,}|~{3,}).*$/gm)];
+  const before = fences
+    .map(({ index }) => index ?? 0)
+    .filter((at) => at <= offset);
+  return before.pop() ?? offset;
 }
 
 /**

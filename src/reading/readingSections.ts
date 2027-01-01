@@ -103,9 +103,10 @@ export function firstVisibleOffset(view: MarkdownView): number {
   const top = visibleTop(view.containerEl, noteEl);
   const limit = startLimit(top, noteEl);
   const sections = noteSections(view);
-  const onScreen = sections.filter(
-    ({ el }) => el.isConnected && el.getBoundingClientRect().bottom > top + 1,
-  );
+  const onScreen = sections.filter(({ el }) => {
+    const rect = el.getBoundingClientRect();
+    return el.isConnected && rect.height > 0 && rect.bottom > top + 1;
+  });
   for (const { el, start, end } of onScreen) {
     const sectionTop = el.getBoundingClientRect().top;
     if (sectionTop > limit) {
@@ -115,12 +116,14 @@ export function firstVisibleOffset(view: MarkdownView): number {
     if (!isSpeakable(source)) {
       continue;
     }
-    if (sectionTop >= top) {
-      return start.offset;
-    }
+    // a section can open with a comment, which Reading View doesn't show
     const inSection = startingTextOffset(el, top, limit, source);
     if (inSection !== null) {
       return start.offset + inSection;
+    }
+    // no text to find, as with math
+    if (sectionTop >= top && !el.textContent?.trim()) {
+      return start.offset;
     }
   }
   for (const { el, start, end } of onScreen) {
