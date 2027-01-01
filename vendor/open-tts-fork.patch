@@ -4669,14 +4669,14 @@ index 90dba86..c1ea073 100644
            store={store}
            provider="openaicompat"
 diff --git a/ui/index.ts b/ui/index.ts
-index ba8ad16..7f9f77a 100644
+index ba8ad16..afa0099 100644
 --- a/ui/index.ts
 +++ b/ui/index.ts
 @@ -1,5 +1,8 @@
  export * from "./codemirror/TTSCodeMirrorCore";
  export * from "./codemirror/TTSLoadingExtension";
 +export * from "./codemirror/TTSWordHighlight";
-+export * from "./rendered/EmbedHighlight";
++export * from "./rendered/WidgetHighlight";
 +export * from "./rendered/RenderedHighlighter";
  export * from "./components/AudioVisualizer";
  export * from "./components/DownloadProgress";
@@ -4686,121 +4686,12 @@ index ba8ad16..7f9f77a 100644
  export * from "./components/TTSSettingsTabComponent";
  export * from "./util/TooltipContext";
 +export * from "./util/SecretPickerContext";
-diff --git a/ui/rendered/EmbedHighlight.ts b/ui/rendered/EmbedHighlight.ts
-new file mode 100644
-index 0000000..4ca4b39
---- /dev/null
-+++ b/ui/rendered/EmbedHighlight.ts
-@@ -0,0 +1,103 @@
-+import { Extension } from "@codemirror/state";
-+import { EditorView, PluginValue, ViewPlugin } from "@codemirror/view";
-+import {
-+  AudioSink,
-+  AudioStore,
-+  AudioTextChunk,
-+  TTSPluginSettings,
-+} from "open-tts";
-+import { highlightPainterFor } from "./highlightRegistry";
-+import { RenderedHighlighter } from "./RenderedHighlighter";
-+
-+const IDLE_POLL_MILLIS = 250;
-+
-+/** The rendered embed widget in the editor that a chunk's text comes from */
-+function findEmbedContent(
-+  view: EditorView,
-+  chunk: AudioTextChunk,
-+): Element | null {
-+  const embeds = view.contentDOM.querySelectorAll(".internal-embed");
-+  for (const embed of Array.from(embeds)) {
-+    // nested embeds are found inside their outermost embed
-+    if (embed.parentElement?.closest(".internal-embed")) {
-+      continue;
-+    }
-+    let position: number;
-+    try {
-+      position = view.posAtDOM(embed);
-+    } catch {
-+      continue;
-+    }
-+    if (position >= chunk.start && position < chunk.end) {
-+      return embed.querySelector(".markdown-embed-content") ?? embed;
-+    }
-+  }
-+  return null;
-+}
-+
-+/** Whether the text being read is in an embed whose highlighter scrolls to it */
-+export function isEmbedScrolledByHighlighter(
-+  view: EditorView,
-+  player: AudioStore,
-+): boolean {
-+  const chunk = player.activeText?.currentChunk;
-+  if (!chunk?.embedded || chunk.timelineStartSeconds == null) {
-+    return false;
-+  }
-+  const content = findEmbedContent(view, chunk);
-+  return !!content && !!highlightPainterFor(content);
-+}
-+
-+/**
-+ * Highlights the sentence and word being read from an ![[embed]] inside the
-+ * embed's rendered content, which editor decorations can't reach.
-+ */
-+export function createEmbedHighlightExtension(
-+  player: AudioStore,
-+  sink: AudioSink,
-+  settings: TTSPluginSettings,
-+  getActiveEditor: () => EditorView | undefined,
-+): Extension {
-+  return ViewPlugin.define((view): PluginValue => {
-+    const highlighter = new RenderedHighlighter(
-+      player,
-+      sink,
-+      settings,
-+      (chunk) =>
-+        // a hidden editor (e.g. behind Reading View) has no visible embeds to mark
-+        chunk.embedded &&
-+        getActiveEditor() === view &&
-+        view.dom.isConnected &&
-+        view.dom.offsetParent !== null
-+          ? findEmbedContent(view, chunk)
-+          : null,
-+    );
-+    // timers run on the editor's own window, which may be a pop-out
-+    const win = view.dom.ownerDocument.defaultView ?? window;
-+    let frame: number | undefined;
-+    let timer: number | undefined;
-+    let destroyed = false;
-+    const tick = () => {
-+      frame = undefined;
-+      timer = undefined;
-+      if (destroyed) {
-+        return;
-+      }
-+      highlighter.update();
-+      if (sink.isPlaying) {
-+        frame = win.requestAnimationFrame(tick);
-+      } else {
-+        timer = win.setTimeout(tick, IDLE_POLL_MILLIS);
-+      }
-+    };
-+    timer = win.setTimeout(tick, 0);
-+    return {
-+      destroy() {
-+        destroyed = true;
-+        if (frame !== undefined) win.cancelAnimationFrame(frame);
-+        if (timer !== undefined) win.clearTimeout(timer);
-+        highlighter.clear();
-+      },
-+    };
-+  });
-+}
 diff --git a/ui/rendered/RenderedHighlighter.ts b/ui/rendered/RenderedHighlighter.ts
 new file mode 100644
-index 0000000..707c72d
+index 0000000..7526efb
 --- /dev/null
 +++ b/ui/rendered/RenderedHighlighter.ts
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,168 @@
 +import {
 +  AudioSink,
 +  AudioStore,
@@ -4810,7 +4701,7 @@ index 0000000..707c72d
 +  estimateWordTimings,
 +  findWordIndexAt,
 +} from "open-tts";
-+import { findTextRange } from "./findTextRange";
++import { findTextRange, withoutLineMarkWords } from "./findTextRange";
 +import { findWordRanges } from "./findWordRanges";
 +import { HighlightPainter, highlightPainterFor } from "./highlightRegistry";
 +import { scrollRangeIntoView } from "./scrollRangeIntoView";
@@ -4839,10 +4730,10 @@ index 0000000..707c72d
 +}
 +
 +/**
-+ * Highlights the sentence and word being spoken in rendered markdown (embeds in
-+ * Live Preview, or Reading View), where editor decorations can't reach. A host
-+ * supplies how to find the rendered element for a chunk and calls `update()`
-+ * each frame while playing.
++ * Highlights the sentence and word being spoken in rendered markdown (embeds and
++ * callouts in Live Preview, or Reading View), where editor decorations can't
++ * reach. A host supplies how to find the rendered element for a chunk and calls
++ * `update()` each frame while playing.
 + */
 +export class RenderedHighlighter {
 +  private match: ChunkMatch | null = null;
@@ -4918,7 +4809,10 @@ index 0000000..707c72d
 +    match.words = match.matched
 +      ? findWordRanges(
 +          match.sentence,
-+          match.timings.map((timing) => timing.word),
++          withoutLineMarkWords(
++            chunk.text,
++            match.timings.map((timing) => timing.word),
++          ),
 +        )
 +      : [];
 +  }
@@ -4966,14 +4860,297 @@ index 0000000..707c72d
 +    }
 +  }
 +}
+diff --git a/ui/rendered/WidgetHighlight.test.ts b/ui/rendered/WidgetHighlight.test.ts
+new file mode 100644
+index 0000000..ad1c37b
+--- /dev/null
++++ b/ui/rendered/WidgetHighlight.test.ts
+@@ -0,0 +1,97 @@
++import { EditorState, StateField } from "@codemirror/state";
++import { Decoration, EditorView, WidgetType } from "@codemirror/view";
++import { AudioStore } from "open-tts";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { isWidgetScrolledByHighlighter } from "./WidgetHighlight";
++
++const CALLOUT = "> [!note] Title\n> Body.";
++
++class CalloutWidget extends WidgetType {
++  constructor(private folded: boolean) {
++    super();
++  }
++
++  toDOM(): HTMLElement {
++    const dom = document.createElement("div");
++    dom.className = "cm-embed-block cm-callout";
++    dom.innerHTML = `<div class="markdown-rendered"><div class="callout ${this.folded ? "is-collapsed" : ""}">Title Body.</div></div>`;
++    return dom;
++  }
++}
++
++/** An editor that draws the document's callout as a widget, as Live Preview does */
++function editorWith(doc: string, folded = false): EditorView {
++  const from = doc.lastIndexOf("\n", doc.indexOf(CALLOUT)) + 1;
++  const to = doc.indexOf(CALLOUT) + CALLOUT.length;
++  const callout = Decoration.set(
++    Decoration.replace({
++      widget: new CalloutWidget(folded),
++      block: true,
++    }).range(from, to),
++  );
++  return new EditorView({
++    state: EditorState.create({
++      doc,
++      extensions: StateField.define({
++        create: () => callout,
++        update: (value) => value,
++        provide: (field) => EditorView.decorations.from(field),
++      }),
++    }),
++    parent: document.body,
++  });
++}
++
++function reading(doc: string, rawText: string, embedded = false): AudioStore {
++  const start = doc.indexOf(rawText);
++  const currentChunk = {
++    rawText,
++    start,
++    end: start + rawText.length,
++    embedded,
++    timelineStartSeconds: 0,
++  };
++  return { activeText: { currentChunk } } as unknown as AudioStore;
++}
++
++describe("isWidgetScrolledByHighlighter", () => {
++  beforeEach(() => {
++    vi.stubGlobal("CSS", { highlights: new Map() });
++    vi.stubGlobal("Highlight", class {});
++  });
++  afterEach(() => {
++    vi.unstubAllGlobals();
++    document.body.innerHTML = "";
++  });
++
++  const doc = `Before it.\n\n  ${CALLOUT}\n\nAfter it.`;
++
++  it.each([
++    ["the callout's title", "> [!note] Title\n", true],
++    ["the callout's body", "> Body.\n\n", true],
++    ["text above, with the callout's indent", "Before it.\n\n  ", false],
++    [
++      "text above that runs into the callout",
++      "it.\n\n  > [!note] Title",
++      false,
++    ],
++    ["text below", "After it.", false],
++  ])("for %s", (_, rawText, expected) => {
++    const view = editorWith(doc);
++    expect(isWidgetScrolledByHighlighter(view, reading(doc, rawText))).toBe(
++      expected,
++    );
++  });
++
++  it("covers an embed inside the callout", () => {
++    const player = reading(doc, "Body.", true);
++    expect(isWidgetScrolledByHighlighter(editorWith(doc), player)).toBe(true);
++  });
++
++  it("leaves a folded callout to the editor", () => {
++    const player = reading(doc, "> Body.");
++    expect(isWidgetScrolledByHighlighter(editorWith(doc, true), player)).toBe(
++      false,
++    );
++  });
++});
+diff --git a/ui/rendered/WidgetHighlight.ts b/ui/rendered/WidgetHighlight.ts
+new file mode 100644
+index 0000000..b5ed945
+--- /dev/null
++++ b/ui/rendered/WidgetHighlight.ts
+@@ -0,0 +1,174 @@
++import { Extension } from "@codemirror/state";
++import {
++  BlockInfo,
++  EditorView,
++  PluginValue,
++  ViewPlugin,
++} from "@codemirror/view";
++import {
++  AudioSink,
++  AudioStore,
++  AudioTextChunk,
++  TTSPluginSettings,
++} from "open-tts";
++import { highlightPainterFor } from "./highlightRegistry";
++import { RenderedHighlighter } from "./RenderedHighlighter";
++
++const IDLE_POLL_MILLIS = 250;
++
++/** The rendered embed widget in the editor that a chunk's text comes from */
++function findEmbedContent(
++  view: EditorView,
++  chunk: AudioTextChunk,
++): Element | null {
++  const embeds = view.contentDOM.querySelectorAll(".internal-embed");
++  for (const embed of Array.from(embeds)) {
++    // nested embeds are found inside their outermost embed
++    if (embed.parentElement?.closest(".internal-embed")) {
++      continue;
++    }
++    let position: number;
++    try {
++      position = view.posAtDOM(embed);
++    } catch {
++      continue;
++    }
++    if (position >= chunk.start && position < chunk.end) {
++      return embed.querySelector(".markdown-embed-content") ?? embed;
++    }
++  }
++  return null;
++}
++
++/** Where a chunk's first word is; its text can start with the space before it */
++function firstWordPosition(chunk: AudioTextChunk): number {
++  return chunk.embedded
++    ? chunk.start
++    : chunk.start + chunk.rawText.search(/\S|$/);
++}
++
++/**
++ * The rendered callout in the editor that a chunk starts in. A chunk that
++ * starts above a callout is left to the editor's own highlight.
++ */
++function findCallout(view: EditorView, chunk: AudioTextChunk): Element | null {
++  const position = firstWordPosition(chunk);
++  const callouts = view.contentDOM.querySelectorAll(".cm-callout");
++  for (const callout of Array.from(callouts)) {
++    let block: BlockInfo;
++    try {
++      block = view.lineBlockAt(view.posAtDOM(callout));
++    } catch {
++      continue;
++    }
++    if (position >= block.from && position < block.to) {
++      return callout;
++    }
++  }
++  return null;
++}
++
++/**
++ * The widget in the editor that shows a chunk's text, or null when the text is
++ * ordinary editor text. An embed inside a callout is part of the callout.
++ */
++function findWidget(
++  view: EditorView,
++  chunk: AudioTextChunk,
++  calloutOf = findCallout,
++): Element | null {
++  return (
++    (chunk.embedded ? findEmbedContent(view, chunk) : null) ??
++    calloutOf(view, chunk)
++  );
++}
++
++/**
++ * Whether the text being read is in a widget whose highlighter scrolls to it.
++ * Text folded away in a callout can't be scrolled to, so the editor scrolls to
++ * the callout instead.
++ */
++export function isWidgetScrolledByHighlighter(
++  view: EditorView,
++  player: AudioStore,
++): boolean {
++  const chunk = player.activeText?.currentChunk;
++  if (!chunk || chunk.timelineStartSeconds == null) {
++    return false;
++  }
++  const widget = findWidget(view, chunk);
++  if (!widget || !highlightPainterFor(widget)) {
++    return false;
++  }
++  const isFolded =
++    widget.matches(".cm-callout") &&
++    !!widget.querySelector(".callout")?.classList.contains("is-collapsed");
++  return !isFolded;
++}
++
++/**
++ * Highlights the sentence and word being read inside a rendered ![[embed]] or
++ * callout, which editor decorations can't reach.
++ */
++export function createWidgetHighlightExtension(
++  player: AudioStore,
++  sink: AudioSink,
++  settings: TTSPluginSettings,
++  getActiveEditor: () => EditorView | undefined,
++): Extension {
++  return ViewPlugin.define((view): PluginValue => {
++    // Looked up once per chunk, as this runs every frame. Callouts only come and
++    // go in an editor update, unlike an embed's content, which loads on its own.
++    let callout: { chunk: AudioTextChunk; element: Element | null } | null =
++      null;
++    const cachedCallout: typeof findCallout = (view, chunk) => {
++      if (callout?.chunk !== chunk) {
++        callout = { chunk, element: findCallout(view, chunk) };
++      }
++      return callout.element;
++    };
++    const highlighter = new RenderedHighlighter(
++      player,
++      sink,
++      settings,
++      (chunk) => {
++        if (getActiveEditor() !== view || !view.dom.isConnected) {
++          return null;
++        }
++        const widget = findWidget(view, chunk, cachedCallout);
++        // a hidden editor (e.g. behind Reading View) has no visible widgets to mark
++        return widget && view.dom.offsetParent !== null ? widget : null;
++      },
++    );
++    // timers run on the editor's own window, which may be a pop-out
++    const win = view.dom.ownerDocument.defaultView ?? window;
++    let frame: number | undefined;
++    let timer: number | undefined;
++    let destroyed = false;
++    const tick = () => {
++      frame = undefined;
++      timer = undefined;
++      if (destroyed) {
++        return;
++      }
++      highlighter.update();
++      if (sink.isPlaying) {
++        frame = win.requestAnimationFrame(tick);
++      } else {
++        timer = win.setTimeout(tick, IDLE_POLL_MILLIS);
++      }
++    };
++    timer = win.setTimeout(tick, 0);
++    return {
++      update() {
++        callout = null;
++      },
++      destroy() {
++        destroyed = true;
++        if (frame !== undefined) win.cancelAnimationFrame(frame);
++        if (timer !== undefined) win.clearTimeout(timer);
++        highlighter.clear();
++      },
++    };
++  });
++}
 diff --git a/ui/rendered/findTextRange.test.ts b/ui/rendered/findTextRange.test.ts
 new file mode 100644
-index 0000000..48cafe9
+index 0000000..83c7541
 --- /dev/null
 +++ b/ui/rendered/findTextRange.test.ts
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,81 @@
 +import { describe, it, expect } from "vitest";
-+import { findTextRange } from "./findTextRange";
++import { findTextRange, withoutLineMarkWords } from "./findTextRange";
 +
 +function render(html: string): HTMLElement {
 +  const root = document.createElement("div");
@@ -5024,13 +5201,41 @@ index 0000000..48cafe9
 +      root.querySelectorAll("p")[1].firstChild,
 +    );
 +  });
++
++  it.each([
++    ["a callout's type", "[!tip]- Title\nBody.", "TitleBody."],
++    ["a callout without a title", "[!note]\nBody.", "Body."],
++    ["a nested callout", "> [!note] Inner\n> Words.", "InnerWords."],
++    ["a heading in a nested callout", "> ## Inner\n> Words.", "InnerWords."],
++    ["list marks", "- One\n2. Two\n- [x] Three", "OneTwoThree"],
++  ])("matches text whose source has %s", (_, spoken, expected) => {
++    const root = render(
++      "<div>Title</div><p>Body.</p><div>Inner</div><p>Words.</p>" +
++        "<ul><li>One</li><li>Two</li><li>Three</li></ul>",
++    );
++    expect(findTextRange(root, spoken)?.toString()).toEqual(expected);
++  });
++});
++
++describe("withoutLineMarkWords", () => {
++  it.each([
++    ["[!note] Make a note.", "note Make a note."],
++    ["- [x] Fix the box.", "x Fix the box."],
++    ["1. Buy 10 apples.", "1 Buy 10 apples."],
++  ])("drops only the mark's word in %s", (spoken, words) => {
++    const [, ...rest] = words.split(" ");
++    expect(withoutLineMarkWords(spoken, words.split(" "))).toEqual([
++      "",
++      ...rest,
++    ]);
++  });
 +});
 diff --git a/ui/rendered/findTextRange.ts b/ui/rendered/findTextRange.ts
 new file mode 100644
-index 0000000..f25b848
+index 0000000..2f58660
 --- /dev/null
 +++ b/ui/rendered/findTextRange.ts
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,130 @@
 +/**
 + * Rendered parts of a note that aren't its text: embed titles and links, the
 + * properties panel, and buttons such as copy-code or fold toggles.
@@ -5092,6 +5297,39 @@ index 0000000..f25b848
 +  return range;
 +}
 +
++/**
++ * Marks that start a source line but aren't in its rendered text: nested quote
++ * marks, a callout's [!type], a heading's #s, and a list item's bullet, number,
++ * or checkbox.
++ */
++const LINE_MARKS =
++  /^(?:[ \t]*>)*[ \t]*(?:\[![^\]\n]+\][+-]?|#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+(?:\[.\][ \t]+)?)?/gm;
++
++/**
++ * Blanks the words that come from line marks, such as "note" from [!note], so
++ * they aren't matched to the same word later in the sentence.
++ */
++export function withoutLineMarkWords(
++  spoken: string,
++  words: string[],
++): string[] {
++  const marks = Array.from(spoken.matchAll(LINE_MARKS), (match) => {
++    const start = match.index ?? 0;
++    return { start, end: start + match[0].length };
++  });
++  let cursor = 0;
++  return words.map((word) => {
++    const index = word ? spoken.indexOf(word, cursor) : -1;
++    if (index < 0) {
++      return word;
++    }
++    cursor = index + word.length;
++    return marks.some(({ start, end }) => index >= start && index < end)
++      ? ""
++      : word;
++  });
++}
++
 +export interface FindTextRangeOptions {
 +  /** Only match text that starts after this range, e.g. the previous sentence */
 +  after?: Range | null;
@@ -5099,17 +5337,14 @@ index 0000000..f25b848
 +
 +/**
 + * Finds where `spoken` appears in the root's rendered text, ignoring
-+ * whitespace. Returns null when it can't be found.
++ * whitespace and, if needed, marks that start a line. Returns null when it
++ * can't be found.
 + */
 +export function findTextRange(
 +  root: Element,
 +  spoken: string,
 +  { after }: FindTextRangeOptions = {},
 +): Range | null {
-+  const needle = spoken.replace(/\s+/g, "");
-+  if (!needle) {
-+    return null;
-+  }
 +  const { text, positions } = indexText(root, withoutWhitespace);
 +  const startAt = after
 +    ? positions.findIndex(
@@ -5119,11 +5354,17 @@ index 0000000..f25b848
 +  if (startAt < 0) {
 +    return null;
 +  }
-+  const index = text.indexOf(needle, startAt);
-+  if (index < 0) {
-+    return null;
++  for (const candidate of [spoken, spoken.replace(LINE_MARKS, "")]) {
++    const needle = candidate.replace(/\s+/g, "");
++    const index = needle ? text.indexOf(needle, startAt) : -1;
++    if (index >= 0) {
++      return rangeBetween(
++        positions[index],
++        positions[index + needle.length - 1],
++      );
++    }
 +  }
-+  return rangeBetween(positions[index], positions[index + needle.length - 1]);
++  return null;
 +}
 diff --git a/ui/rendered/findWordRanges.test.ts b/ui/rendered/findWordRanges.test.ts
 new file mode 100644

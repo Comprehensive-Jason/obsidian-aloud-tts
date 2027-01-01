@@ -10,8 +10,8 @@ import {
   createLoadingSpinnerExtension,
   createTTSHighlightExtension,
   createWordHighlightExtension,
-  createEmbedHighlightExtension,
-  isEmbedScrolledByHighlighter,
+  createWidgetHighlightExtension,
+  isWidgetScrolledByHighlighter,
   ObsidianLoadingWidgetFactory,
   PlayerView,
 } from "open-tts/ui";
@@ -163,9 +163,9 @@ export function TTSCodeMirror(
         if (!obsidianEditor) {
           return;
         }
-        // scrolling to the whole embed would fight scrolling to its sentence
+        // scrolling to the whole embed or callout would fight scrolling to its sentence
         const editorView = obsidian.activeEditor;
-        if (editorView && isEmbedScrolledByHighlighter(editorView, player)) {
+        if (editorView && isWidgetScrolledByHighlighter(editorView, player)) {
           return;
         }
         const fromPos = obsidianEditor.offsetToPos(from);
@@ -180,7 +180,7 @@ export function TTSCodeMirror(
       settings.settings,
       () => obsidian.activeEditor,
     ),
-    createEmbedHighlightExtension(
+    createWidgetHighlightExtension(
       player,
       sink,
       settings.settings,
