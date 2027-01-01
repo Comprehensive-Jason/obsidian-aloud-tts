@@ -1,7 +1,12 @@
 import { MarkdownView } from "obsidian";
 import { AudioTextChunk } from "open-tts";
 import { locateInSource } from "./locateInSource";
-import { visibleTextOffset, visibleTop } from "./visibleText";
+import {
+  startingTextOffset,
+  startLimit,
+  visibleTextOffset,
+  visibleTop,
+} from "./visibleText";
 
 /**
  * Reading View's rendered sections. Obsidian doesn't publish this structure,
@@ -85,20 +90,37 @@ export function findReadingRoot(
     : (preview(view).renderer?.sizerEl ?? first.el);
 }
 
-/** Source offset of the first text that's at least partly on screen */
+/**
+ * Source offset of the first paragraph that begins near the top of the screen,
+ * or else of the first text that's at least partly on screen
+ */
 export function firstVisibleOffset(view: MarkdownView): number {
   const { containerEl } = preview(view);
   // the container also holds Aloud's own toolbar, above the note
   const noteEl =
     containerEl.querySelector(".markdown-preview-view") ?? containerEl;
   const top = visibleTop(view.containerEl, noteEl);
+  const limit = startLimit(top, noteEl);
   const sections = noteSections(view);
-  for (const { el, start, end } of sections) {
-    const rect = el.getBoundingClientRect();
-    if (!el.isConnected || rect.bottom <= top + 1) {
-      continue;
+  const onScreen = sections.filter(
+    ({ el }) => el.isConnected && el.getBoundingClientRect().bottom > top + 1,
+  );
+  for (const { el, start, end } of onScreen) {
+    const sectionTop = el.getBoundingClientRect().top;
+    if (sectionTop > limit) {
+      break;
     }
-    if (rect.top >= top) {
+    if (sectionTop >= top) {
+      return start.offset;
+    }
+    const source = view.data.slice(start.offset, end.offset);
+    const inSection = startingTextOffset(el, top, limit, source);
+    if (inSection !== null) {
+      return start.offset + inSection;
+    }
+  }
+  for (const { el, start, end } of onScreen) {
+    if (el.getBoundingClientRect().top >= top) {
       return start.offset;
     }
     const source = view.data.slice(start.offset, end.offset);

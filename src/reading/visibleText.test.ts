@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { visibleTextOffset, visibleTop } from "./visibleText";
+import {
+  startingTextOffset,
+  visibleTextOffset,
+  visibleTop,
+} from "./visibleText";
 
 // jsdom has no layout: each element's data-y stands in for where it's drawn
 const original = Object.getOwnPropertyDescriptor(
@@ -82,7 +86,8 @@ describe("visibleTextOffset", () => {
     {
       name: "text after an embed that contains the same words",
       source: "> Title\n> ![[Snippet]]\n>\n> Summary\n>\n> Summary",
-      html: `<p data-y="-90">Title <span class="internal-embed"><p>Summary</p></span></p>
+      html: `<p data-y="-120">Title</p>
+        <div class="internal-embed"><p data-y="-90">Summary</p></div>
         <p data-y="10">Summary</p><p data-y="50">Summary</p>`,
       line: "> Summary",
     },
@@ -101,6 +106,14 @@ describe("visibleTextOffset", () => {
       line: "> So $x^2$ is even.",
     },
     {
+      name: "a paragraph starting with inline math",
+      source: "> [!info] Title\n> First.\n>\n> $x^2$ is even.",
+      html: `<div class="callout-title" data-y="-200">Title</div>
+        <p data-y="-90">First.</p>
+        <p data-y="10"><span class="math"></span> is even.</p>`,
+      line: "> $x^2$ is even.",
+    },
+    {
       name: "nothing when all the text is above the top",
       source: "Gone",
       html: `<p data-y="-90">Gone</p>`,
@@ -108,6 +121,47 @@ describe("visibleTextOffset", () => {
     },
   ])("finds $name", ({ source, html, line }) => {
     expect(startingLine(html, source)).toBe(line);
+  });
+
+  it("picks the first matching line after an embed instead of a later duplicate", () => {
+    const source = "> Title\n> ![[Snippet]]\n>\n> Summary\n>\n> Summary";
+    const html = `<p data-y="-120">Title</p>
+      <div class="internal-embed"><p data-y="-90">Summary</p></div>
+      <p data-y="10">Summary</p><p data-y="50">Summary</p>`;
+    const root = new DOMParser().parseFromString(html, "text/html").body;
+    expect(visibleTextOffset(root, 0, source)).toBe(
+      source.indexOf("> Summary"),
+    );
+  });
+});
+
+describe("startingTextOffset", () => {
+  const source = "> First.\n>\n> Second.\n>\n> Third.";
+  it.each([
+    {
+      name: "skips a paragraph cut off at the top",
+      ys: [-10, 30, 60],
+      line: "> Second.",
+    },
+    {
+      name: "takes one that begins right at the top",
+      ys: [0, 30, 60],
+      line: "> First.",
+    },
+    {
+      name: "finds nothing when the next one begins too far down",
+      ys: [-10, 300, 400],
+      line: null,
+    },
+  ])("$name", ({ ys, line }) => {
+    const html = ["First.", "Second.", "Third."]
+      .map((text, i) => `<p data-y="${ys[i]}">${text}</p>`)
+      .join("");
+    const root = new DOMParser().parseFromString(html, "text/html").body;
+    const start = startingTextOffset(root, 0, 200, source);
+    expect(start === null ? null : source.slice(start).split("\n")[0]).toBe(
+      line,
+    );
   });
 });
 
@@ -120,5 +174,16 @@ describe("visibleTop", () => {
     header.getBoundingClientRect = () => new DOMRect(0, 0, 100, 90);
     note.getBoundingClientRect = () => new DOMRect(0, 40, 100, 800);
     expect(visibleTop(view, note)).toBe(90);
+  });
+
+  it("skips the part under the status bar once the header slides away", () => {
+    const view = document.createElement("div");
+    view.style.setProperty("--safe-area-inset-top", "52px");
+    const header = view.appendChild(document.createElement("div"));
+    header.className = "view-header";
+    const note = view.appendChild(document.createElement("div"));
+    header.getBoundingClientRect = () => new DOMRect(0, -64, 100, 64);
+    note.getBoundingClientRect = () => new DOMRect(0, 0, 100, 800);
+    expect(visibleTop(view, note)).toBe(52);
   });
 });
