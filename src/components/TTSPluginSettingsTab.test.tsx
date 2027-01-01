@@ -45,6 +45,7 @@ describe("TTSSettingTab", () => {
       "Document audio destination",
       "Text chunking",
       "Comments",
+      "Callout types",
     ]);
   });
 
@@ -81,6 +82,9 @@ describe("TTSSettingTab", () => {
 
     await tab.setControlValue("commentHandling", "skip");
     expect(settings.settings.commentHandling).toBe("skip");
+
+    await tab.setControlValue("calloutTypeHandling", "read");
+    expect(settings.settings.calloutTypeHandling).toBe("read");
   });
 
   it("resumes playback on hide when playback was active on open", async () => {

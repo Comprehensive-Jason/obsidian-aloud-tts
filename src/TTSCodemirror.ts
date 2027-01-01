@@ -3,7 +3,13 @@ import { EditorView, Panel, ViewPlugin, showPanel } from "@codemirror/view";
 import { editorEditorField, editorInfoField } from "obsidian";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
-import { AudioSink, AudioStore, TTSPluginSettingsStore } from "open-tts";
+import {
+  AudioSink,
+  AudioStore,
+  CalloutTypeHandling,
+  TTSPluginSettingsStore,
+  cleanMarkup,
+} from "open-tts";
 import {
   createDOM,
   destroyDOM,
@@ -138,6 +144,27 @@ const obsidianTheme = EditorView.theme({
   },
 });
 
+/**
+ * Where the first line with something to speak starts and ends. A chunk can
+ * begin with an image and runs up to the start of the next chunk, which can be a
+ * callout or table. Each is drawn as one block, and scrolling to a tall one would
+ * push the text off screen.
+ */
+function firstSpokenLine(
+  text: string,
+  calloutTypes: CalloutTypeHandling,
+): { start: number; end: number } | null {
+  let lineStart = 0;
+  for (const line of text.split("\n")) {
+    if (cleanMarkup(line, calloutTypes).trim()) {
+      const start = lineStart + line.search(/\S/);
+      return { start, end: lineStart + line.trimEnd().length };
+    }
+    lineStart += line.length + 1;
+  }
+  return null;
+}
+
 export function TTSCodeMirror(
   player: AudioStore,
   settings: TTSPluginSettingsStore,
@@ -168,10 +195,25 @@ export function TTSCodeMirror(
         if (editorView && isWidgetScrolledByHighlighter(editorView, player)) {
           return;
         }
-        const fromPos = obsidianEditor.offsetToPos(from);
-        const toPos = obsidianEditor.offsetToPos(to);
+        const text = obsidianEditor.getRange(
+          obsidianEditor.offsetToPos(from),
+          obsidianEditor.offsetToPos(to),
+        );
+        const line = firstSpokenLine(
+          text,
+          settings.settings.calloutTypeHandling,
+        );
+        if (!line) {
+          return;
+        }
         player.markProgrammaticScroll();
-        obsidianEditor.scrollIntoView({ from: fromPos, to: toPos }, true);
+        obsidianEditor.scrollIntoView(
+          {
+            from: obsidianEditor.offsetToPos(from + line.start),
+            to: obsidianEditor.offsetToPos(from + line.end),
+          },
+          true,
+        );
       },
     ),
     createWordHighlightExtension(

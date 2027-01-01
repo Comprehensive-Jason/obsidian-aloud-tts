@@ -719,7 +719,7 @@ index f875c35..194e776 100644
     * Calls text to speech, returning audio data with its media format.
     * For now, providers should return format "mp3" to match the current player assumptions.
 diff --git a/src/player/ActiveAudioText.ts b/src/player/ActiveAudioText.ts
-index 31a2115..43d8bdd 100644
+index 31a2115..128ae72 100644
 --- a/src/player/ActiveAudioText.ts
 +++ b/src/player/ActiveAudioText.ts
 @@ -5,7 +5,15 @@ import { AudioSystem } from "./AudioSystem";
@@ -734,12 +734,12 @@ index 31a2115..43d8bdd 100644
 +  CommentPart,
 +} from "./AudioTextChunk";
 +import { cleanComment } from "../util/cleanMarkdown";
-+import { CommentHandling } from "./TTSPluginSettings";
++import { CalloutTypeHandling, CommentHandling } from "./TTSPluginSettings";
 +import { findUnrendered } from "../util/findUnrendered";
  
  export interface TextEdit {
    position: number;
-@@ -154,33 +162,119 @@ export class ActiveAudioTextImpl implements ActiveAudioText {
+@@ -154,33 +162,121 @@ export class ActiveAudioTextImpl implements ActiveAudioText {
    }
  }
  
@@ -838,6 +838,7 @@ index 31a2115..43d8bdd 100644
    opts: AudioTextOptions,
    chunkType: "sentence" | "paragraph" = "sentence",
 +  commentHandling: CommentHandling = "read",
++  calloutTypeHandling: CalloutTypeHandling = "skip",
  ): AudioText {
 -  const splits =
 -    chunkType === "sentence"
@@ -863,6 +864,7 @@ index 31a2115..43d8bdd 100644
 +      end: opts.start + segment.end,
 +      embedded: segment.embedded,
 +      comment: segment.comment,
++      calloutTypeHandling,
      });
 +    const isSkipped = segment.comment && commentHandling === "skip";
      // Only include chunks that have actual text content after cleaning
@@ -876,7 +878,7 @@ index 31a2115..43d8bdd 100644
      }
    }
    return observable({
-@@ -189,8 +283,8 @@ export function buildTrack(
+@@ -189,8 +285,8 @@ export function buildTrack(
      friendlyName:
        opts.filename +
        ": " +
@@ -915,10 +917,10 @@ index fd1bc00..28658e1 100644
    destroy(): void;
  }
 diff --git a/src/player/AudioStore.test.ts b/src/player/AudioStore.test.ts
-index 7742e99..cf63212 100644
+index 7742e99..0ceb822 100644
 --- a/src/player/AudioStore.test.ts
 +++ b/src/player/AudioStore.test.ts
-@@ -38,6 +38,23 @@ describe("AudioStore", () => {
+@@ -38,6 +38,40 @@ describe("AudioStore", () => {
      expect(store.activeText?.isPlaying).toEqual(true);
    });
  
@@ -939,10 +941,27 @@ index 7742e99..cf63212 100644
 +    ]);
 +  });
 +
++  test("should announce callout types when the setting says read", async () => {
++    store.destroy();
++    store = createStore({
++      ttsSettings: { ...DEFAULT_SETTINGS, calloutTypeHandling: "read" },
++    });
++    const text = "> [!tip] A title to read";
++    const txt = await store.startPlayer({
++      text,
++      filename: "note.md",
++      start: 0,
++      end: text.length,
++    });
++    expect(txt.audio.chunks.map((chunk) => chunk.text)).toEqual([
++      "Tip: A title to read",
++    ]);
++  });
++
    test("should activate", async () => {
      const text = "later tater";
      await store.startPlayer({
-@@ -60,6 +77,7 @@ describe("AudioStore", () => {
+@@ -60,6 +94,7 @@ describe("AudioStore", () => {
          minChunkLength = 1,
          start = 0,
          end = start + text.length,
@@ -950,7 +969,7 @@ index 7742e99..cf63212 100644
        }: Partial<AudioTextOptions> = {},
        deps: MaybeStoreDependencies = {},
      ): Promise<ActiveAudioText> {
-@@ -71,6 +89,7 @@ describe("AudioStore", () => {
+@@ -71,6 +106,7 @@ describe("AudioStore", () => {
          start,
          end,
          minChunkLength,
@@ -958,7 +977,7 @@ index 7742e99..cf63212 100644
        });
        return active;
      }
-@@ -230,6 +249,76 @@ describe("AudioStore", () => {
+@@ -230,6 +266,76 @@ describe("AudioStore", () => {
        expect(aat.position).toBe(2);
      });
  
@@ -1035,7 +1054,7 @@ index 7742e99..cf63212 100644
      test("should reset audio after current track finishes when text in next track is edited", async () => {
        vi.useFakeTimers();
        const duration = 5;
-@@ -277,6 +366,85 @@ describe("AudioStore", () => {
+@@ -277,6 +383,85 @@ describe("AudioStore", () => {
        expect(tts.call.mock.calls[3][0]).toMatch(/^New /);
      });
  
@@ -1122,10 +1141,10 @@ index 7742e99..cf63212 100644
        const a = "First there was one. ";
        const b = "Then there was two.";
 diff --git a/src/player/AudioStore.ts b/src/player/AudioStore.ts
-index 9430a1c..604994f 100644
+index 9430a1c..8a07ac1 100644
 --- a/src/player/AudioStore.ts
 +++ b/src/player/AudioStore.ts
-@@ -250,7 +250,11 @@ class AudioStoreImpl implements AudioStore {
+@@ -250,7 +250,12 @@ class AudioStoreImpl implements AudioStore {
  
    async startPlayer(opts: AudioTextOptions): Promise<ActiveAudioText> {
      await this.system.audioSink.clearMedia();
@@ -1134,11 +1153,12 @@ index 9430a1c..604994f 100644
 +      opts,
 +      this.system.settings.chunkType,
 +      this.system.settings.commentHandling,
++      this.system.settings.calloutTypeHandling,
 +    );
      this.activeText?.destroy();
      mobx.runInAction(
        () => (this.activeText = new ActiveAudioTextImpl(audio, this.system)),
-@@ -272,14 +276,8 @@ class AudioStoreImpl implements AudioStore {
+@@ -272,14 +277,8 @@ class AudioStoreImpl implements AudioStore {
    });
  
    enableAutoScrollAndScrollToCurrent = mobx.action((): void => {
@@ -1155,12 +1175,13 @@ index 9430a1c..604994f 100644
  
    markProgrammaticScroll = (): void => {
 diff --git a/src/player/AudioTextChunk.ts b/src/player/AudioTextChunk.ts
-index 8e8ae2e..0a37086 100644
+index 8e8ae2e..e0fd89c 100644
 --- a/src/player/AudioTextChunk.ts
 +++ b/src/player/AudioTextChunk.ts
-@@ -1,10 +1,13 @@
+@@ -1,10 +1,14 @@
 -import cleanMarkup from "../util/cleanMarkdown";
 +import cleanMarkup, { cleanComment } from "../util/cleanMarkdown";
++import type { CalloutTypeHandling } from "./TTSPluginSettings";
  import { CancellablePromise } from "./CancellablePromise";
  import { TTSErrorInfo } from "../models/tts-model";
  import { AudioData } from "../models/tts-model";
@@ -1173,7 +1194,7 @@ index 8e8ae2e..0a37086 100644
  
  /** data to run TTS on */
  export interface AudioTextOptions {
-@@ -16,6 +19,8 @@ export interface AudioTextOptions {
+@@ -16,6 +20,8 @@ export interface AudioTextOptions {
    end: number;
    // minimum chunk length before merging with the next (e.g. short sentences are added to the next sentence)
    minChunkLength?: number;
@@ -1182,7 +1203,7 @@ index 8e8ae2e..0a37086 100644
  }
  
  /** Container for lazily loaded TTS that's text has been chunked for faster streaming of output and seeking of position by chunk */
-@@ -56,9 +61,26 @@ export class AudioTextChunk {
+@@ -56,9 +62,30 @@ export class AudioTextChunk {
    /** Monotonic timeline end (seconds) within the owning epoch */
    timelineEndSeconds?: number;
  
@@ -1196,13 +1217,17 @@ index 8e8ae2e..0a37086 100644
 +   */
 +  readonly embedded: boolean;
 +
++  private readonly calloutTypeHandling: CalloutTypeHandling;
++
 +  constructor(opts: {
 +    rawText: string;
 +    start: number;
 +    end: number;
 +    comment?: CommentPart;
 +    embedded?: boolean;
++    calloutTypeHandling?: CalloutTypeHandling;
 +  }) {
++    this.calloutTypeHandling = opts.calloutTypeHandling ?? "skip";
 +    this.embedded = opts.embedded ?? false;
      this.rawText = opts.rawText;
 -    this.text = cleanMarkup(this.rawText);
@@ -1211,15 +1236,24 @@ index 8e8ae2e..0a37086 100644
      this.start = opts.start;
      this.end = opts.end;
      this.duration = undefined;
-@@ -105,12 +127,19 @@ export class AudioTextChunk {
+@@ -105,12 +132,28 @@ export class AudioTextChunk {
      this.invalidateTimeline();
    }
  
 +  /** Turns this chunk's markdown into speakable text */
 +  clean(rawText: string): string {
 +    return this.comment
-+      ? cleanComment(rawText, this.comment === "start")
-+      : cleanMarkup(rawText);
++      ? cleanComment(
++          rawText,
++          this.comment === "start",
++          this.calloutTypeHandling,
++        )
++      : cleanMarkup(rawText, this.calloutTypeHandling);
++  }
++
++  /** The text as Obsidian shows it, which can differ from what is spoken */
++  get renderedText(): string {
++    return cleanMarkup(this.rawText, "rendered");
 +  }
 +
    updateText(rawText: string) {
@@ -1232,7 +1266,7 @@ index 8e8ae2e..0a37086 100644
      this.reset();
    }
  
-@@ -130,12 +159,18 @@ export class AudioTextChunk {
+@@ -130,12 +173,18 @@ export class AudioTextChunk {
      this.audio = audio;
      this.loading = false;
    }
@@ -1477,10 +1511,10 @@ index 619980c..73b34a4 100644
      vi.useRealTimers();
    });
 diff --git a/src/player/TTSPluginSettings.ts b/src/player/TTSPluginSettings.ts
-index 91e3eaf..7284ec9 100644
+index 91e3eaf..fbf21fc 100644
 --- a/src/player/TTSPluginSettings.ts
 +++ b/src/player/TTSPluginSettings.ts
-@@ -1,33 +1,77 @@
+@@ -1,33 +1,81 @@
 +import * as mobx from "mobx";
  import { action, observable } from "mobx";
 -import { SettingsMigration, TTSModelOptions } from "../models/tts-model";
@@ -1526,10 +1560,14 @@ index 91e3eaf..7284ec9 100644
 +/** Whether obsidian %% comments %% are read aloud */
 +export type CommentHandling = "read" | "skip";
 +
++/** Whether a callout's type, e.g. "success", is read aloud before its title */
++export type CalloutTypeHandling = "read" | "skip";
++
  export type TTSPluginSettings = {
    modelProvider: ModelProvider;
    chunkType: "sentence" | "paragraph";
 +  commentHandling: CommentHandling;
++  calloutTypeHandling: CalloutTypeHandling;
    playbackSpeed: number;
    cacheType: "local" | "vault";
    cacheDurationMillis: number;
@@ -1569,7 +1607,7 @@ index 91e3eaf..7284ec9 100644
  
  export interface InworldModelConfig {
    /** the API key to use */
-@@ -74,6 +118,19 @@ export interface OpenAIModelConfig {
+@@ -74,6 +122,19 @@ export interface OpenAIModelConfig {
  /** Response formats supported by OpenAI-compatible TTS APIs */
  export type OpenAICompatResponseFormat = "mp3" | "wav" | "pcm";
  
@@ -1589,7 +1627,7 @@ index 91e3eaf..7284ec9 100644
  export interface OpenAICompatModelConfig {
    /** the API key to use. Not required */
    openaicompat_apiKey: string;
-@@ -87,6 +144,10 @@ export interface OpenAICompatModelConfig {
+@@ -87,6 +148,10 @@ export interface OpenAICompatModelConfig {
    openaicompat_responseFormat: OpenAICompatResponseFormat;
    /** the generation speed to request from compatible TTS APIs. Defaults to 1. */
    openaicompat_generationSpeed: number;
@@ -1600,7 +1638,7 @@ index 91e3eaf..7284ec9 100644
  }
  
  export interface ElevenLabsModelConfig {
-@@ -202,18 +263,34 @@ export const modelProviders = [
+@@ -202,18 +267,35 @@ export const modelProviders = [
    "fish",
    "inworld",
    "polly",
@@ -1621,6 +1659,7 @@ index 91e3eaf..7284ec9 100644
    modelProvider: "openai",
    chunkType: "sentence",
 +  commentHandling: "read",
++  calloutTypeHandling: "skip",
    playbackSpeed: 1.0,
 +  secretNames: {},
    cacheDurationMillis: 1000 * 60 * 60 * 24 * 7, // 7 days
@@ -1635,7 +1674,7 @@ index 91e3eaf..7284ec9 100644
    // gemini
    gemini_apiKey: "",
    gemini_ttsModel: "gemini-3.8-flash-lite-tts",
-@@ -236,9 +313,11 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+@@ -236,9 +318,11 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
    openaicompat_ttsVoice: "",
    openaicompat_responseFormat: "mp3",
    openaicompat_generationSpeed: 1,
@@ -1648,7 +1687,7 @@ index 91e3eaf..7284ec9 100644
    elevenlabs_voice: "",
    elevenlabs_stability: 0.5,
    elevenlabs_similarity: 0.75,
-@@ -274,6 +353,10 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+@@ -274,6 +358,10 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
    polly_voiceId: "Joanna",
    polly_engine: "neural",
  
@@ -1659,7 +1698,7 @@ index 91e3eaf..7284ec9 100644
    version: 2,
    audioFolder: "aloud",
    audioExportDestination: "download",
-@@ -281,6 +364,8 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
+@@ -281,6 +369,8 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
  
  export interface PluginSettingsStoreOptions {
    onSettingsMigrated?: (migration: SettingsMigration) => void;
@@ -1668,7 +1707,7 @@ index 91e3eaf..7284ec9 100644
  }
  
  export function migrateProviderSettings(
-@@ -311,6 +396,27 @@ export interface TTSPluginSettingsStore {
+@@ -311,6 +401,27 @@ export interface TTSPluginSettingsStore {
      settings: Partial<TTSPluginSettings>,
    ) => Promise<void>;
    setSpeed(speed: number): void;
@@ -1696,7 +1735,7 @@ index 91e3eaf..7284ec9 100644
  }
  
  export async function pluginSettingsStore(
-@@ -318,18 +424,76 @@ export async function pluginSettingsStore(
+@@ -318,18 +429,76 @@ export async function pluginSettingsStore(
    saveData: (data: unknown) => Promise<void>,
    options?: PluginSettingsStoreOptions,
  ): Promise<TTSPluginSettingsStore> {
@@ -1774,7 +1813,7 @@ index 91e3eaf..7284ec9 100644
            const error = await REGISTRY[
              store.settings.modelProvider
            ].validateConnection(store.settings);
-@@ -343,7 +507,7 @@ export async function pluginSettingsStore(
+@@ -343,7 +512,7 @@ export async function pluginSettingsStore(
          if (migrations.length === 0) {
            return [];
          }
@@ -1783,7 +1822,7 @@ index 91e3eaf..7284ec9 100644
          for (const migration of migrations) {
            if (migration.notice) {
              options?.onSettingsMigrated?.(migration);
-@@ -354,19 +518,59 @@ export async function pluginSettingsStore(
+@@ -354,19 +523,59 @@ export async function pluginSettingsStore(
        updateSettings: async (
          update: Partial<TTSPluginSettings>,
        ): Promise<void> => {
@@ -1848,7 +1887,7 @@ index 91e3eaf..7284ec9 100644
        },
        async updateModelSpecificSettings(
          provider: ModelProvider,
-@@ -391,11 +595,15 @@ export async function pluginSettingsStore(
+@@ -391,11 +600,15 @@ export async function pluginSettingsStore(
        settings: observable,
        apiKeyValid: observable,
        apiKeyError: observable,
@@ -1864,7 +1903,7 @@ index 91e3eaf..7284ec9 100644
    await store.migrateSettings();
    return store;
  }
-@@ -426,6 +634,10 @@ const parsePluginSettings = (toParse: unknown): TTSPluginSettings => {
+@@ -426,6 +639,10 @@ const parsePluginSettings = (toParse: unknown): TTSPluginSettings => {
    if (data.version < 2) {
      data = migrateToVersion2(data);
    }
@@ -1877,15 +1916,15 @@ index 91e3eaf..7284ec9 100644
  
 diff --git a/src/player/buildTrack.test.ts b/src/player/buildTrack.test.ts
 new file mode 100644
-index 0000000..383f55c
+index 0000000..f6a8c46
 --- /dev/null
 +++ b/src/player/buildTrack.test.ts
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,172 @@
 +import { describe, it, expect } from "vitest";
 +import { buildTrack } from "./ActiveAudioText";
 +import { AudioTextChunk } from "./AudioTextChunk";
 +import { onMultiTextChanged } from "./onMultiTextChanged";
-+import { CommentHandling } from "./TTSPluginSettings";
++import { CalloutTypeHandling, CommentHandling } from "./TTSPluginSettings";
 +
 +function chunksOf(
 +  text: string,
@@ -2010,9 +2049,51 @@ index 0000000..383f55c
 +    });
 +    expect(track.chunks).toEqual([]);
 +  });
++
++  it("reads or skips callout types, and keeps doing so after an edit", () => {
++    const text = "> [!success]\n\n> [!success] The title of it\n";
++    const build = (handling?: CalloutTypeHandling) =>
++      buildTrack(
++        { text, filename: "note.md", start: 0, end: text.length },
++        "paragraph",
++        "read",
++        handling,
++      ).chunks;
++    expect(spoken(build()).join(" ")).toEqual("The title of it");
++
++    const read = build("read");
++    expect(spoken(read).join(" ").replace(/\s+/g, " ")).toEqual(
++      "Success: Success: The title of it",
++    );
++    read.at(-1)!.updateText("> [!warning] Edited");
++    expect(read.at(-1)!.text).toEqual("Warning: Edited");
++  });
++
++  it("keeps the markdown of a chunk that is typed in", () => {
++    const text = "> [!note] Hello **world** today";
++    const chunks = buildTrack(
++      { text, filename: "note.md", start: 0, end: text.length },
++      "sentence",
++      "read",
++      "read",
++    ).chunks;
++    onMultiTextChanged(
++      [{ position: text.indexOf("today"), type: "add", text: "of " }],
++      chunks,
++    );
++    expect(chunks[0].rawText).toEqual("> [!note] Hello **world** of today");
++    expect(chunks[0].text).toEqual("Note: Hello world of today");
++  });
++
++  it("has nothing to say for untitled nested callouts that are skipped", () => {
++    const text = "> [!outer]\n> > [!inner]\n> > Body text that is read here.";
++    expect(spoken(chunksOf(text)).join(" ")).toEqual(
++      "Body text that is read here.",
++    );
++  });
 +});
 diff --git a/src/player/onMultiTextChanged.ts b/src/player/onMultiTextChanged.ts
-index 80c617f..18c78e8 100644
+index 80c617f..7dc914a 100644
 --- a/src/player/onMultiTextChanged.ts
 +++ b/src/player/onMultiTextChanged.ts
 @@ -1,4 +1,3 @@
@@ -2020,7 +2101,7 @@ index 80c617f..18c78e8 100644
  import { AudioTextChunk } from "./AudioTextChunk";
  
  /**
-@@ -24,18 +23,20 @@ export function onMultiTextChanged(
+@@ -24,18 +23,22 @@ export function onMultiTextChanged(
          if (isAffected) {
            for (const [track, idx] of chunks.map((x, i) => [x, i] as const)) {
              const isLast = idx === chunks.length - 1;
@@ -2038,13 +2119,16 @@ index 80c617f..18c78e8 100644
 +                // embedded text isn't in the document, so only its range grows
                  const split = position - track.start;
                  const updatedText =
-                   track.text.slice(0, split) + text + track.text.slice(split);
+-                  track.text.slice(0, split) + text + track.text.slice(split);
 -                const cleanedText = cleanMarkup(updatedText);
++                  track.rawText.slice(0, split) +
++                  text +
++                  track.rawText.slice(split);
 +                const cleanedText = track.clean(updatedText);
                  if (updatedText != track.rawText) {
                    track.rawText = updatedText;
                  }
-@@ -75,7 +76,7 @@ export function onMultiTextChanged(
+@@ -75,7 +78,7 @@ export function onMultiTextChanged(
                const removedBefore = Math.max(0, track.start - left);
                const removed = Math.min(
                  right - Math.max(left, track.start),
@@ -2053,7 +2137,7 @@ index 80c617f..18c78e8 100644
                );
                update = {
                  updateType: "left",
-@@ -109,8 +110,9 @@ export function onMultiTextChanged(
+@@ -109,8 +112,9 @@ export function onMultiTextChanged(
              //     return `${x}: '${(track as any)[x]}' -> '${(updates as any)[x]}'`;
              //   }),
              // );
@@ -2604,7 +2688,7 @@ index 034720e..b365f95 100644
  
    const unsupportedFormat: string = audio.format;
 diff --git a/src/util/cleanMarkdown.test.ts b/src/util/cleanMarkdown.test.ts
-index ce25235..247ed44 100644
+index ce25235..e0d227d 100644
 --- a/src/util/cleanMarkdown.test.ts
 +++ b/src/util/cleanMarkdown.test.ts
 @@ -189,6 +189,19 @@ This is the real content.`;
@@ -2627,26 +2711,151 @@ index ce25235..247ed44 100644
    it("should not remove text that just happens to have dashes", () => {
      const md = `---not frontmatter---
  Just some text with dashes`;
+@@ -341,4 +354,41 @@ Just some text with dashes`;
+     expect(cleaned).toContain("Column 2");
+     expect(cleaned).toContain("Column 3");
+   });
++
++  it.each([
++    ["> > Nested", "Nested"],
++    ["- > In a list", "- In a list"],
++    ["> 1. > In a quoted list", "1. In a quoted list"],
++    [">\n> After a blank line", "\nAfter a blank line"],
++    ["5 > 3", "5 > 3"],
++  ])("removes quote marks from %j", (md, expected) => {
++    expect(cleanMarkup(md)).toEqual(expected);
++  });
++
++  describe("callout types", () => {
++    it.each([
++      ["> [!success] Done", "Success: Done", "Done", "Done"],
++      ["> [!success]\n> Body", "Success:\nBody", "\nBody", "Success\nBody"],
++      [">[!note]\r\n> Body", "Note:\r\nBody", "\r\nBody", "Note\r\nBody"],
++      ["> [!my-note|right]- Title", "My note: Title", "Title", "Title"],
++      ["- > [!tip] Item", "- Tip: Item", "- Item", "- Item"],
++      ["> > [!FAQ]+ Inner", "Faq: Inner", "Inner", "Inner"],
++      ["[!note] Selected", "Note: Selected", "Selected", "Selected"],
++      ["> [!|right] Title", "Title", "Title", "Title"],
++    ])("handles %j", (md, read, skip, rendered) => {
++      expect(cleanMarkup(md, "read")).toEqual(read);
++      expect(cleanMarkup(md, "skip")).toEqual(skip);
++      expect(cleanMarkup(md, "rendered")).toEqual(rendered);
++    });
++
++    it.each([
++      "See [!note] here",
++      "- [!important] Remember this.",
++      "First.\n[!a-z] matches other characters.",
++      "[!note]Tight",
++    ])("leaves %j, which isn't a callout", (md) => {
++      expect(cleanMarkup(md, "read")).toEqual(md);
++      expect(cleanMarkup(md, "skip")).toEqual(md);
++    });
++  });
+ });
 diff --git a/src/util/cleanMarkdown.ts b/src/util/cleanMarkdown.ts
-index af2afe9..7082c00 100644
+index af2afe9..228ca61 100644
 --- a/src/util/cleanMarkdown.ts
 +++ b/src/util/cleanMarkdown.ts
-@@ -46,6 +46,8 @@ export default function cleanMarkup(md: string) {
+@@ -4,12 +4,17 @@
+  * Has miscellaneous additions to support weird stuff like Better Bibtex Citekeys
+  *
+  * */
+-export default function cleanMarkup(md: string) {
++export default function cleanMarkup(
++  md: string,
++  calloutTypes: CalloutTypeText = "skip",
++) {
+   let output = md || "";
+ 
+   // First, remove frontmatter (must be done before other transformations)
+   output = removeFrontMatter(output);
+ 
++  output = cleanQuotes(output, calloutTypes);
++
+   // Convert LaTeX math to speakable text (before other markdown processing
+   // since $ can interfere with emphasis regexes)
+   output = output.replace(/\$\$([\s\S]*?)\$\$/g, (_, m) => cleanMath(m));
+@@ -46,9 +51,8 @@ export default function cleanMarkup(md: string) {
          .replace(/^#/, "")
          .replace("#", ", "),
      )
+-    // Remove blockquotes
+-    .replace(/^(\n)?\s{0,3}>\s?/gm, "$1")
+-    // .replace(/(^|\n)\s{0,3}>\s?/g, '\n\n')
 +    // Remove obsidian block ids (" ^block-id" ending a line, or on a line of its own)
 +    .replace(/(?:^|[ \t]+)\^[A-Za-z0-9-]+[ \t]*$/gm, "")
-     // Remove blockquotes
-     .replace(/^(\n)?\s{0,3}>\s?/gm, "$1")
-     // .replace(/(^|\n)\s{0,3}>\s?/g, '\n\n')
-@@ -97,6 +99,12 @@ export default function cleanMarkup(md: string) {
+     // Remove reference-style links?
+     .replace(/^\s{1,2}\[(.*?)\]: (\S+)( ".*?")?\s*$/g, "")
+     // Remove atx-style headers
+@@ -97,6 +101,73 @@ export default function cleanMarkup(md: string) {
    return output;
  }
  
++/**
++ * What a callout's [!type] becomes: "read" announces it before the title, "skip"
++ * drops it, and "rendered" gives what Obsidian shows, which is the type only
++ * when there is no title.
++ */
++export type CalloutTypeText = "read" | "skip" | "rendered";
++
++/** A line's quote marks, or the list mark and quote marks of a quote in a list */
++const QUOTE_MARKS =
++  /^(?:[ \t]*>[ \t>]*(?:((?:[-*+]|\d+[.)])[ \t]+)>[ \t>]*)?|([ \t]*(?:[-*+]|\d+[.)])[ \t]+)>[ \t>]*)/;
++
++/** A callout's [!type|metadata] and fold mark */
++const CALLOUT_TYPE = /^\[!([^\]|]*)(?:\|[^\]]*)?\][+-]?(?=\s|$)[ \t]*/;
++
++/**
++ * Removes quote marks and handles callout types. Works line by line, so every
++ * mode gives the same number of lines.
++ */
++function cleanQuotes(md: string, calloutTypes: CalloutTypeText): string {
++  return md
++    .split("\n")
++    .map((line, i) => {
++      const marks = QUOTE_MARKS.exec(line);
++      // a selection can start after the quote mark
++      if (!marks && i > 0) {
++        return line;
++      }
++      const listMark = marks?.[1] ?? marks?.[2] ?? "";
++      const text = line.slice(marks?.[0].length ?? 0);
++      const type = CALLOUT_TYPE.exec(text);
++      if (!type) {
++        return listMark + text;
++      }
++      const title = text.slice(type[0].length);
++      return listMark + calloutLabel(type[1], title, calloutTypes) + title;
++    })
++    .join("\n");
++}
++
++function calloutLabel(
++  type: string,
++  title: string,
++  calloutTypes: CalloutTypeText,
++): string {
++  // as Obsidian titles a callout that has none, e.g. "My note" for [!my-note]
++  const name = type.trim().replace(/-/g, " ").toLowerCase();
++  const label = name.charAt(0).toUpperCase() + name.slice(1);
++  const hasTitle = !!title.trim();
++  if (!label || calloutTypes === "skip") {
++    return "";
++  }
++  if (calloutTypes === "rendered") {
++    return hasTitle ? "" : label;
++  }
++  return hasTitle ? `${label}: ` : `${label}:`;
++}
++
 +/** Cleans a piece of an obsidian %% comment %% */
-+export function cleanComment(md: string, announce: boolean): string {
-+  const text = cleanMarkup(md.replace(/^%%|%%$/g, "")).trim();
++export function cleanComment(
++  md: string,
++  announce: boolean,
++  calloutTypes?: CalloutTypeText,
++): string {
++  const text = cleanMarkup(md.replace(/^%%|%%$/g, ""), calloutTypes).trim();
 +  return text && announce ? `comment: ${text}` : text;
 +}
 +
@@ -3687,14 +3896,14 @@ index 0000000..67042e1
 +  ];
 +}
 diff --git a/ui/components/TTSSettingsTabComponent.tsx b/ui/components/TTSSettingsTabComponent.tsx
-index 1cb3131..48b7054 100644
+index 1cb3131..b8174cc 100644
 --- a/ui/components/TTSSettingsTabComponent.tsx
 +++ b/ui/components/TTSSettingsTabComponent.tsx
 @@ -1,16 +1,18 @@
  import { observer } from "mobx-react-lite";
  import * as React from "react";
 -import { AudioStore } from "open-tts";
-+import { AudioStore, CommentHandling } from "open-tts";
++import { AudioStore, CalloutTypeHandling, CommentHandling } from "open-tts";
  import {
    AudioExportDestination,
    ModelProvider,
@@ -3754,7 +3963,7 @@ index 1cb3131..48b7054 100644
        <SettingSection title="Storage">
          <CacheDuration store={store} player={player} />
          <AudioFolderComponent store={store} />
-@@ -108,28 +117,53 @@ const AudioOptions: React.FC<{
+@@ -108,28 +117,76 @@ const AudioOptions: React.FC<{
    store: TTSPluginSettingsStore;
  }> = observer(({ store }) => {
    return (
@@ -3823,11 +4032,34 @@ index 1cb3131..48b7054 100644
 +        </div>
        </div>
 -    </div>
++      <div className="setting-item">
++        <div className="setting-item-info">
++          <div className="setting-item-name">Callout types</div>
++          <div className="setting-item-description">
++            Read a callout&apos;s type aloud before its title, such as
++            &quot;Success:&quot;, or skip it.
++          </div>
++        </div>
++        <div className="setting-item-control">
++          <select
++            className="dropdown"
++            value={store.settings.calloutTypeHandling}
++            onChange={(e) =>
++              void store.updateSettings({
++                calloutTypeHandling: e.target.value as CalloutTypeHandling,
++              })
++            }
++          >
++            <option value="read">Read aloud</option>
++            <option value="skip">Skip</option>
++          </select>
++        </div>
++      </div>
 +    </>
    );
  });
  
-@@ -243,6 +277,112 @@ const PlayerDisplayMode: React.FC<{
+@@ -243,6 +300,112 @@ const PlayerDisplayMode: React.FC<{
    );
  });
  
@@ -4686,12 +4918,121 @@ index ba8ad16..afa0099 100644
  export * from "./components/TTSSettingsTabComponent";
  export * from "./util/TooltipContext";
 +export * from "./util/SecretPickerContext";
+diff --git a/ui/rendered/RenderedHighlighter.test.ts b/ui/rendered/RenderedHighlighter.test.ts
+new file mode 100644
+index 0000000..2a201b9
+--- /dev/null
++++ b/ui/rendered/RenderedHighlighter.test.ts
+@@ -0,0 +1,103 @@
++import {
++  AudioSink,
++  AudioStore,
++  AudioTextChunk,
++  CalloutTypeHandling,
++  TTSPluginSettings,
++} from "open-tts";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  RenderedHighlighter,
++  SENTENCE_HIGHLIGHT,
++  WORD_HIGHLIGHT,
++} from "./RenderedHighlighter";
++
++describe("RenderedHighlighter", () => {
++  let highlights: Map<string, { ranges: Range[] }>;
++
++  beforeEach(() => {
++    highlights = new Map();
++    vi.stubGlobal("CSS", { highlights });
++    vi.stubGlobal(
++      "Highlight",
++      class {
++        ranges: Range[];
++        constructor(...ranges: Range[]) {
++          this.ranges = ranges;
++        }
++      },
++    );
++  });
++  afterEach(() => {
++    vi.unstubAllGlobals();
++    document.body.innerHTML = "";
++  });
++
++  /** The highlighted sentence, and the word highlighted at each second */
++  function highlight(
++    html: string,
++    rawText: string,
++    calloutTypeHandling: CalloutTypeHandling,
++  ): { sentence?: string; words: (string | undefined)[] } {
++    document.body.innerHTML = `<div>${html}</div>`;
++    const chunk = new AudioTextChunk({
++      rawText,
++      start: 0,
++      end: rawText.length,
++      calloutTypeHandling,
++    });
++    chunk.timelineStartSeconds = 0;
++    const spoken = chunk.text.match(/[\w:.]+/g) ?? [];
++    chunk.audio = {
++      wordTimings: spoken.map((word, i) => ({
++        word,
++        start: i,
++        end: i + 1,
++      })),
++    } as never;
++    const sink = { currentTime: 0 };
++    const highlighter = new RenderedHighlighter(
++      { activeText: { currentChunk: chunk } } as unknown as AudioStore,
++      sink as unknown as AudioSink,
++      { highlightWords: true } as TTSPluginSettings,
++      () => document.body.firstElementChild,
++    );
++    const shown = (name: string) => highlights.get(name)?.ranges[0]?.toString();
++    const words = spoken.map((_, i) => {
++      sink.currentTime = i + 0.5;
++      highlighter.update();
++      return shown(WORD_HIGHLIGHT);
++    });
++    return { sentence: shown(SENTENCE_HIGHLIGHT), words };
++  }
++
++  it("doesn't mistake an announced callout type for a word in the title", () => {
++    const html = "<div>Make a note</div><p>Note: Make a note</p>";
++    expect(highlight(html, "> [!note] Make a note", "read")).toEqual({
++      sentence: "Make a note",
++      words: [undefined, "Make", "a", "note"],
++    });
++  });
++
++  it.each(["read", "skip"] as const)(
++    "finds a callout in a list when types are set to %s",
++    (handling) => {
++      const html = "<ul><li><div>Take one</div></li></ul>";
++      const { sentence, words } = highlight(
++        html,
++        "- > [!tip] Take one",
++        handling,
++      );
++      expect(sentence).toEqual("Take one");
++      expect(words.slice(-2)).toEqual(["Take", "one"]);
++    },
++  );
++
++  it("finds the body of an untitled callout that is skipped", () => {
++    const html = "<div>Note</div><p>Body text</p>";
++    expect(highlight(html, ">[!note]\n> Body text", "skip").words).toEqual([
++      "Body",
++      "text",
++    ]);
++  });
++});
 diff --git a/ui/rendered/RenderedHighlighter.ts b/ui/rendered/RenderedHighlighter.ts
 new file mode 100644
-index 0000000..7526efb
+index 0000000..87951c5
 --- /dev/null
 +++ b/ui/rendered/RenderedHighlighter.ts
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,169 @@
 +import {
 +  AudioSink,
 +  AudioStore,
@@ -4701,7 +5042,7 @@ index 0000000..7526efb
 +  estimateWordTimings,
 +  findWordIndexAt,
 +} from "open-tts";
-+import { findTextRange, withoutLineMarkWords } from "./findTextRange";
++import { findTextRange, withoutUnrenderedWords } from "./findTextRange";
 +import { findWordRanges } from "./findWordRanges";
 +import { HighlightPainter, highlightPainterFor } from "./highlightRegistry";
 +import { scrollRangeIntoView } from "./scrollRangeIntoView";
@@ -4782,9 +5123,9 @@ index 0000000..7526efb
 +
 +  private matchChunk(chunk: AudioTextChunk, root: Element): ChunkMatch {
 +    const after = this.previous?.root === root ? this.previous.sentence : null;
++    const text = chunk.renderedText;
 +    const sentence =
-+      findTextRange(root, chunk.text, { after }) ??
-+      findTextRange(root, chunk.text);
++      findTextRange(root, text, { after }) ?? findTextRange(root, text);
 +    if (sentence) {
 +      this.previous = { root, sentence };
 +    }
@@ -4809,8 +5150,9 @@ index 0000000..7526efb
 +    match.words = match.matched
 +      ? findWordRanges(
 +          match.sentence,
-+          withoutLineMarkWords(
++          withoutUnrenderedWords(
 +            chunk.text,
++            chunk.renderedText,
 +            match.timings.map((timing) => timing.word),
 +          ),
 +        )
@@ -5145,12 +5487,12 @@ index 0000000..b5ed945
 +}
 diff --git a/ui/rendered/findTextRange.test.ts b/ui/rendered/findTextRange.test.ts
 new file mode 100644
-index 0000000..83c7541
+index 0000000..04c29cd
 --- /dev/null
 +++ b/ui/rendered/findTextRange.test.ts
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,92 @@
 +import { describe, it, expect } from "vitest";
-+import { findTextRange, withoutLineMarkWords } from "./findTextRange";
++import { findTextRange, withoutUnrenderedWords } from "./findTextRange";
 +
 +function render(html: string): HTMLElement {
 +  const root = document.createElement("div");
@@ -5202,40 +5544,51 @@ index 0000000..83c7541
 +    );
 +  });
 +
-+  it.each([
-+    ["a callout's type", "[!tip]- Title\nBody.", "TitleBody."],
-+    ["a callout without a title", "[!note]\nBody.", "Body."],
-+    ["a nested callout", "> [!note] Inner\n> Words.", "InnerWords."],
-+    ["a heading in a nested callout", "> ## Inner\n> Words.", "InnerWords."],
-+    ["list marks", "- One\n2. Two\n- [x] Three", "OneTwoThree"],
-+  ])("matches text whose source has %s", (_, spoken, expected) => {
-+    const root = render(
-+      "<div>Title</div><p>Body.</p><div>Inner</div><p>Words.</p>" +
-+        "<ul><li>One</li><li>Two</li><li>Three</li></ul>",
-+    );
-+    expect(findTextRange(root, spoken)?.toString()).toEqual(expected);
-+  });
++  it.each([["list marks", "- One\n2. Two\n- [x] Three", "OneTwoThree"]])(
++    "matches text whose source has %s",
++    (_, spoken, expected) => {
++      const root = render(
++        "<div>Title</div><p>Body.</p><div>Inner</div><p>Words.</p>" +
++          "<ul><li>One</li><li>Two</li><li>Three</li></ul>",
++      );
++      expect(findTextRange(root, spoken)?.toString()).toEqual(expected);
++    },
++  );
 +});
 +
-+describe("withoutLineMarkWords", () => {
++describe("withoutUnrenderedWords", () => {
 +  it.each([
-+    ["[!note] Make a note.", "note Make a note."],
-+    ["- [x] Fix the box.", "x Fix the box."],
-+    ["1. Buy 10 apples.", "1 Buy 10 apples."],
-+  ])("drops only the mark's word in %s", (spoken, words) => {
++    ["Note: Make a note.", "Make a note.", "Note: Make a note."],
++    ["- Tip: Take a tip.", "- Take a tip.", "Tip: Take a tip."],
++    ["- [x] Fix the box.", "- [x] Fix the box.", "x Fix the box."],
++    ["Note: Make a note.", "Make a note.", "note make a note"],
++    ["1. Buy 10 apples.", "1. Buy 10 apples.", "1 Buy 10 apples."],
++  ])("drops only the mark's word in %s", (spoken, rendered, words) => {
 +    const [, ...rest] = words.split(" ");
-+    expect(withoutLineMarkWords(spoken, words.split(" "))).toEqual([
++    expect(withoutUnrenderedWords(spoken, rendered, words.split(" "))).toEqual([
 +      "",
 +      ...rest,
 +    ]);
 +  });
++
++  it("keeps every word when the lines can't be paired up", () => {
++    const words = ["One.", "Two."];
++    expect(withoutUnrenderedWords("One.\nTwo.", "One.", words)).toEqual(words);
++  });
++
++  it("keeps a callout type that is shown as the title", () => {
++    const words = ["Note:", "Body."];
++    expect(
++      withoutUnrenderedWords("Note:\nBody.", "Note\nBody.", words),
++    ).toEqual(words);
++  });
 +});
 diff --git a/ui/rendered/findTextRange.ts b/ui/rendered/findTextRange.ts
 new file mode 100644
-index 0000000..2f58660
+index 0000000..4b1c00b
 --- /dev/null
 +++ b/ui/rendered/findTextRange.ts
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,163 @@
 +/**
 + * Rendered parts of a note that aren't its text: embed titles and links, the
 + * properties panel, and buttons such as copy-code or fold toggles.
@@ -5298,28 +5651,61 @@ index 0000000..2f58660
 +}
 +
 +/**
-+ * Marks that start a source line but aren't in its rendered text: nested quote
-+ * marks, a callout's [!type], a heading's #s, and a list item's bullet, number,
-+ * or checkbox.
++ * Marks that start a source line but aren't in its rendered text: a heading's
++ * #s, and a list item's bullet, number, or checkbox.
 + */
 +const LINE_MARKS =
-+  /^(?:[ \t]*>)*[ \t]*(?:\[![^\]\n]+\][+-]?|#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+(?:\[.\][ \t]+)?)?/gm;
++  /^[ \t]*(?:#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+(?:\[.\][ \t]+)?)?/gm;
++
++/** The parts of each spoken line that its rendered line doesn't have */
++function findSpokenOnly(
++  spoken: string,
++  rendered: string,
++): { start: number; end: number }[] {
++  const spokenLines = spoken.split("\n");
++  const renderedLines = rendered.split("\n");
++  if (spokenLines.length !== renderedLines.length) {
++    return []; // the lines can't be paired up
++  }
++  let lineStart = 0;
++  return spokenLines.map((line, i) => {
++    const shown = renderedLines[i];
++    const shorter = Math.min(line.length, shown.length);
++    let suffix = 0;
++    while (suffix < shorter && line.at(-1 - suffix) === shown.at(-1 - suffix)) {
++      suffix++;
++    }
++    let prefix = 0;
++    while (prefix < shorter - suffix && line[prefix] === shown[prefix]) {
++      prefix++;
++    }
++    const part = {
++      start: lineStart + prefix,
++      end: lineStart + line.length - suffix,
++    };
++    lineStart += line.length + 1;
++    return part;
++  });
++}
 +
 +/**
-+ * Blanks the words that come from line marks, such as "note" from [!note], so
-+ * they aren't matched to the same word later in the sentence.
++ * Blanks the spoken words that aren't in the rendered text, such as a list
++ * number or an announced callout type, so they aren't matched to the same word
++ * later in the sentence.
 + */
-+export function withoutLineMarkWords(
++export function withoutUnrenderedWords(
 +  spoken: string,
++  rendered: string,
 +  words: string[],
 +): string[] {
 +  const marks = Array.from(spoken.matchAll(LINE_MARKS), (match) => {
 +    const start = match.index ?? 0;
 +    return { start, end: start + match[0].length };
-+  });
++  }).concat(findSpokenOnly(spoken, rendered));
++  const text = spoken.toLowerCase();
 +  let cursor = 0;
 +  return words.map((word) => {
-+    const index = word ? spoken.indexOf(word, cursor) : -1;
++    const index = word ? text.indexOf(word.toLowerCase(), cursor) : -1;
 +    if (index < 0) {
 +      return word;
 +    }

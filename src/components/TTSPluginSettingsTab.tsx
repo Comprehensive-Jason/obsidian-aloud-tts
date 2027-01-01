@@ -141,6 +141,11 @@ export class TTSSettingTab extends PluginSettingTab {
           await this.settings.updateSettings({ commentHandling: value });
         }
         break;
+      case "calloutTypeHandling":
+        if (value === "read" || value === "skip") {
+          await this.settings.updateSettings({ calloutTypeHandling: value });
+        }
+        break;
     }
   }
 
@@ -335,6 +340,18 @@ export class TTSSettingTab extends PluginSettingTab {
             control: {
               type: "dropdown",
               key: "commentHandling",
+              options: {
+                read: "Read aloud",
+                skip: "Skip",
+              },
+            },
+          },
+          {
+            name: "Callout types",
+            desc: 'Read a callout\'s type aloud before its title, such as "Success:", or skip it.',
+            control: {
+              type: "dropdown",
+              key: "calloutTypeHandling",
               options: {
                 read: "Read aloud",
                 skip: "Skip",

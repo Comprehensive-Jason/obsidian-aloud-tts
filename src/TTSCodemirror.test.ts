@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { EditorState, Extension, type StateField } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { editorEditorField, editorInfoField } from "obsidian";
+import { createTTSHighlightExtension } from "open-tts/ui";
 import { TTSCodeMirror } from "./TTSCodemirror";
 import {
   createTestAudioStore,
@@ -128,6 +129,81 @@ describe("TTSCodemirror", () => {
       const cell = mountEditor(extension, note);
 
       expect(cell.dom.querySelector(".cm-panels")).toBeNull();
+    });
+  });
+
+  describe("autoscroll", () => {
+    /** The text scrolled to when the chunk is read */
+    async function scrolledText(
+      doc: string,
+      chunk: string,
+      calloutTypeHandling: "read" | "skip" = "skip",
+    ): Promise<string | null> {
+      const settings = await createTestSettingsStore();
+      await settings.updateSettings({ calloutTypeHandling });
+      const scrollIntoView = vi.fn();
+      const offsetToPos = (offset: number) => ({ line: 0, ch: offset });
+      const bridge = {
+        ...createMockObsidianBridge(),
+        activeObsidianEditor: {
+          offsetToPos,
+          getRange: (from: { ch: number }, to: { ch: number }) =>
+            doc.slice(from.ch, to.ch),
+          scrollIntoView,
+        },
+      };
+      TTSCodeMirror(
+        createTestAudioStore(),
+        settings,
+        new FakeAudioSink(),
+        bridge as any,
+      );
+      const onAutoscroll = vi.mocked(createTTSHighlightExtension).mock
+        .lastCall![4]!;
+      const from = doc.indexOf(chunk);
+      onAutoscroll({ from, to: from + chunk.length });
+      if (!scrollIntoView.mock.lastCall) {
+        return null;
+      }
+      const [range, center] = scrollIntoView.mock.lastCall;
+      expect(center).toBe(true);
+      return doc.slice(range.from.ch, range.to.ch);
+    }
+
+    it("stops before a callout that follows the sentence", async () => {
+      const doc = "One. Two.\n\n> [!note] Title\n> Text.";
+
+      expect(await scrolledText(doc, "Two.\n\n")).toBe("Two.");
+    });
+
+    it("stops at a heading read together with the callout under it", async () => {
+      const doc = "## Short\n\n> [!note] Title\n> Text.";
+
+      expect(await scrolledText(doc, "## Short\n\n> [!note] Title\n")).toBe(
+        "## Short",
+      );
+    });
+
+    it("skips blank lines before the sentence", async () => {
+      expect(await scrolledText("One.\n\nTwo.", "\n\nTwo.")).toBe("Two.");
+    });
+
+    it("skips an image above the sentence", async () => {
+      const doc = "![[a.png]]\n\nBelow the image.  \nMore.";
+
+      expect(await scrolledText(doc, doc)).toBe("Below the image.");
+    });
+
+    it("goes to an untitled callout when its type is read", async () => {
+      const doc = "> [!success]-\n> Body.";
+
+      expect(await scrolledText(doc, doc, "read")).toBe("> [!success]-");
+    });
+
+    it("stays put when nothing is left to read", async () => {
+      const doc = "One. \n\n> [!note] Title";
+
+      expect(await scrolledText(doc, " \n\n")).toBeNull();
     });
   });
 
